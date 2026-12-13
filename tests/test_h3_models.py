@@ -55,9 +55,10 @@ def test_the_allow_list_is_exactly_three_choices_with_ref2va_the_default():
     assert list(h3.MODEL_CHOICES) == ["ref2va", "hybrid-b25", "hybrid-b20"]
     assert h3.DEFAULT_MODEL == "ref2va"
     assert {k: v["file"] for k, v in h3.MODEL_CHOICES.items()} == FILE_OF
-    assert h3.MODEL_CHOICES["ref2va"]["label"] == "Original (MiniMax ref2va)"
-    assert h3.MODEL_CHOICES["hybrid-b25"]["label"] == "Hybrid — sharper picture & sound (b25)"
-    assert h3.MODEL_CHOICES["hybrid-b20"]["label"] == "Hybrid — stronger likeness (b20)"
+    # what users see (Lau, 14 Dec 2026): Model A / B / C; the internal values above stay as they are
+    assert {k: v["label"] for k, v in h3.MODEL_CHOICES.items()} == {"ref2va": "Model A", "hybrid-b25": "Model B",
+                                                                    "hybrid-b20": "Model C"}
+    assert [h3.model_label(k) for k in ("ref2va", "hybrid-b25", "hybrid-b20")] == ["Model A", "Model B", "Model C"]
 
 
 @pytest.mark.parametrize("value", [None, ""])
@@ -251,12 +252,14 @@ def test_a_new_job_defaults_to_the_original_and_shows_it_in_the_status(tmp_path,
     assert svc.read_meta(svc.job_dir(root, job))["model"] == "ref2va"
     st = h3.status(root, job)
     assert st["model"] == "ref2va" and "model" not in st["request"]            # the frozen settings are as before
+    assert st["model_label"] == "Model A"
 
 
 @pytest.mark.parametrize("model", ["hybrid-b25", "hybrid-b20"])
 def test_the_chosen_model_is_frozen_in_the_job_and_used_by_the_swap(tmp_path, clip_bytes, model):
     root, job = new_job(tmp_path, clip_bytes, model=model)
     assert h3.status(root, job)["model"] == model
+    assert h3.status(root, job)["model_label"] == {"hybrid-b25": "Model B", "hybrid-b20": "Model C"}[model]
     g = h3.graph_for(root, job, "swap")
     assert g["15"]["inputs"]["unet_name"] == FILE_OF[model]
     assert h3.stage_model(root, job, "swap") == model

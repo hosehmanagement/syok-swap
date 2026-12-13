@@ -23,7 +23,7 @@ Routes:
                             MODEL_CHOICES); anything else is a 400. It is a query parameter so the router can check it
                             without reading the multipart body it streams through; a form field "model" is never read.
                             A hybrid whose file is not on the Volume yet: 409, and its download (CPU only) starts once.
-    GET    /status/{job}    -> h3_engine.status(...) (with "model") plus "estimate"
+    GET    /status/{job}    -> h3_engine.status(...) (with "model" and its display name "model_label": Model A/B/C) plus "estimate"
     GET    /mask/{job}      -> check.mp4 (video/mp4) once the mask check is ready (409 before)
     POST   /generate/{job}  the PAID step (big GPU) -> {"state": "queued", "resume": bool}
     GET    /result/{job}    -> h3.mp4 (video/mp4), 409 until done; header X-Syok-H3-Model = the job's model
@@ -58,12 +58,12 @@ MODEL_HEADER = "X-Syok-H3-Model"
 
 
 def model_downloading(model):
-    return (f"The {h3.model_label(model)} model file (about 21 GB) is not on your Modal account yet. Its download has started "
-            "(CPU only, no GPU). Try again in about half an hour, or pick Original (MiniMax ref2va).")
+    return (f"{h3.model_label(model)} (about 21 GB) is not on your Modal account yet. Its download has started "
+            "(CPU only, no GPU). Try again in about half an hour, or pick Model A.")
 
 
 def model_unavailable(model):
-    return f"The {h3.model_label(model)} model is not set up on this engine. Pick Original (MiniMax ref2va)."
+    return f"{h3.model_label(model)} is not set up on this engine. Pick Model A."
 
 # What one live run measured (contract / docs/H3.md): the mask check took about 17 minutes on a cold L4, and a 6 s clip at
 # 480p swapped in about 3 minutes on an L40S. Only that one data point exists, so other resolutions get no swap time.

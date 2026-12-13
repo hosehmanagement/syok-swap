@@ -1,5 +1,8 @@
 # H3 model A/B test, 14 Dec 2026: Original (ref2va) vs Hybrid b25 vs Hybrid b20
 
+> **Names used in the app since 14 Dec 2026:** **Model A** = Original (ref2va), **Model B** = Hybrid b25 (hybrid-b25),
+> **Model C** = Hybrid b20 (hybrid-b20). This record keeps the names the test was run under.
+
 One short test with the same inputs for all three models. The only difference between the runs is the H3 model file.
 - Clip: Mixkit 28287 (720p), seconds 0 to 6.
 - Photo: `fixtures/h3/fictional_man.jpg`, a fictional AI-made face.

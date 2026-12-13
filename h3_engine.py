@@ -136,18 +136,20 @@ OFFICIAL_URL_HOSTS = ("dl.fbaipublicfiles.com",)     # the only non-Hugging-Face
 #     ({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}); the only header difference is an empty
 #     "__metadata__" ({}), which ComfyUI v0.41.2 reads the same as none. So UNETLoader loads them the same way.
 #   - size and sha256 below = the Hub API's LFS size / sha256 at the pinned revision; fetch checks both after the download.
-# The quality claims (b25: sharper picture and sound; b20: stronger reference likeness) are the author's own, subjective.
+# The quality claims (b25: sharper picture and sound; b20: stronger reference likeness) are the author's own, subjective; the
+# 14 Dec 2026 A/B test (docs/ab-2026-12-14) did not confirm them. Users see only "Model A" / "Model B" / "Model C" (the
+# label below, Lau's naming of 14 Dec 2026); the values (ref2va, hybrid-b25, hybrid-b20) stay the API and allow-list names.
 DEFAULT_MODEL = "ref2va"
 DIFFUSION_LOADER_TITLE = "H3 Diffusion Model"           # the one UNETLoader in simple.api.json (node 15) and face.api.json (13)
 BASE_DIFFUSION_FILE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
 HYBRID_REPO = "smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models"
 HYBRID_REVISION = "a36feb17fbd1f20ff4bdd509ccd07e2b7b585a38"
 MODEL_CHOICES = {
-    "ref2va": {"file": BASE_DIFFUSION_FILE, "label": "Original (MiniMax ref2va)"},
+    "ref2va": {"file": BASE_DIFFUSION_FILE, "label": "Model A"},
     "hybrid-b25": {"file": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
-                   "label": "Hybrid \u2014 sharper picture & sound (b25)"},
+                   "label": "Model B"},
     "hybrid-b20": {"file": "minimax_h3_hybrid_fl2va_ref2va_b20-49-int8.safetensors",
-                   "label": "Hybrid \u2014 stronger likeness (b20)"},
+                   "label": "Model C"},
 }
 ALT_MODEL_FILES = [{"folder": "diffusion_models", "file": v["file"], "for": ("swap", "faces"), "model": k}
                    for k, v in MODEL_CHOICES.items() if k != DEFAULT_MODEL]
@@ -747,7 +749,7 @@ def _expire_stuck(d, meta, now):
 def status(root, job, now=None):
     d, _ = _h3_meta(root, job)
     m = _expire_stuck(d, tsvc.read_meta(d), time.time() if now is None else now)
-    return {"job": job, "engine": m.get("engine"), "model": job_model(m), "check": m["check"], "swap": m["swap"],
+    return {"job": job, "engine": m.get("engine"), "model": job_model(m), "model_label": model_label(job_model(m)), "check": m["check"], "swap": m["swap"],
             "faces": m.get("faces") or dict(IDLE_FACES), "request": m["request"],
             "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS}
 
