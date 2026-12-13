@@ -1,0 +1,68 @@
+{
+ "frames": 141,
+ "sample_frames": [
+  0,
+  35,
+  70,
+  105,
+  140
+ ],
+ "shift": 2,
+ "mask_coverage_pct": 41.0,
+ "likeness_baseline_original_actor": 0.119,
+ "source_face_sharpness": 575.2,
+ "source_audio_lufs": null,
+ "source_audio_peak_dbfs": null,
+ "models": {
+  "ref2va": {
+   "bg_mad_vs_source": 3.21,
+   "bg_mad_vs_source_p95_frame": 3.45,
+   "likeness_sface_mean": 0.736,
+   "likeness_sface_min": 0.639,
+   "frames_face_found": "141/141",
+   "face_sharpness_laplacian_var": 340.0,
+   "audio_lufs": -70.0,
+   "audio_peak_dbfs": null,
+   "audio_rms_dbfs": -240.0,
+   "audio_seconds": 5.9
+  },
+  "b25": {
+   "bg_mad_vs_source": 3.18,
+   "bg_mad_vs_source_p95_frame": 3.38,
+   "likeness_sface_mean": 0.712,
+   "likeness_sface_min": 0.602,
+   "frames_face_found": "141/141",
+   "face_sharpness_laplacian_var": 301.6,
+   "audio_lufs": -70.0,
+   "audio_peak_dbfs": null,
+   "audio_rms_dbfs": -240.0,
+   "audio_seconds": 5.9
+  },
+  "b20": {
+   "bg_mad_vs_source": 3.19,
+   "bg_mad_vs_source_p95_frame": 3.4,
+   "likeness_sface_mean": 0.721,
+   "likeness_sface_min": 0.591,
+   "frames_face_found": "141/141",
+   "face_sharpness_laplacian_var": 304.5,
+   "audio_lufs": -70.0,
+   "audio_peak_dbfs": null,
+   "audio_rms_dbfs": -240.0,
+   "audio_seconds": 5.9
+  }
+ },
+ "pairs": {
+  "ref2va-b25": {
+   "inside_mask": 13.78,
+   "outside_mask": 0.36
+  },
+  "ref2va-b20": {
+   "inside_mask": 14.15,
+   "outside_mask": 0.36
+  },
+  "b25-b20": {
+   "inside_mask": 2.55,
+   "outside_mask": 0.23
+  }
+ }
+}
