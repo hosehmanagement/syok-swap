@@ -13,6 +13,11 @@ on:
         description: "Job id printed by 'prepare' (only for stage = swap)"
         type: string
         default: ""
+      model:
+        description: "H3 model for 'prepare' (the job keeps it for its swap): ref2va = the original, hybrid-b25, hybrid-b20"
+        type: choice
+        options: [ref2va, hybrid-b25, hybrid-b20]
+        default: ref2va
 permissions:
   contents: read
 jobs:
@@ -38,7 +43,7 @@ jobs:
         if: ${{ inputs.stage == 'prepare' }}
         run: |
           curl -fsSL -o clip.mp4 https://assets.mixkit.co/videos/28287/28287-720.mp4
-          modal run h3_app.py::new --video clip.mp4 --photo fixtures/h3/fictional_man.jpg --consent yes --length 6 2>&1 | tee new.log
+          modal run h3_app.py::new --video clip.mp4 --photo fixtures/h3/fictional_man.jpg --consent yes --length 6 --model "${{ inputs.model }}" 2>&1 | tee new.log
           JOB=$(grep -o '"job": *"[^"]*"' new.log | head -1 | sed 's/.*: *"//;s/"//')
           test -n "$JOB"
           echo "JOB ID: $JOB" | tee -a "$GITHUB_STEP_SUMMARY"
