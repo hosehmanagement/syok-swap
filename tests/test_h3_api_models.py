@@ -77,7 +77,7 @@ def test_no_model_is_the_original_and_status_shows_it(tmp_path):
     up = r.upload()
     assert up.status_code == 200, up.text
     st = r.c.get(f"/status/{up.json()['job']}").json()
-    assert st["model"] == "ref2va"
+    assert st["model"] == "ref2va" and st["model_label"] == "Model A"
     assert r.calls["model_weights"] == []
 
 
@@ -120,7 +120,9 @@ def test_a_model_form_field_is_never_read(tmp_path):
 def test_a_hybrid_not_downloaded_yet_is_a_409_and_its_download_starts_once(tmp_path, state):
     r = Rig(tmp_path, model_weights={"hybrid-b25": state, "hybrid-b20": "ready"})
     up = r.upload("hybrid-b25")
-    assert up.status_code == 409 and "Hybrid — sharper picture & sound (b25)" in up.json()["error"]
+    err = up.json()["error"]
+    assert up.status_code == 409 and err.startswith("Model B ") and "pick Model A" in err
+    assert not any(w in err for w in ("Hybrid", "hybrid", "ref2va", "b25", "b20", "Original"))   # display names only
     assert r.jobs() == [] and r.calls["check"] == 0
     assert r.calls["model_weights"] == (["hybrid-b25"] if state == "missing" else [])
     assert r.upload("hybrid-b20").status_code == 200                           # the other one is unaffected
@@ -131,6 +133,7 @@ def test_without_model_wiring_only_the_original_is_offered(tmp_path):
     assert r.upload().status_code == 200
     up = r.upload("hybrid-b25")
     assert up.status_code == 409 and r.calls["check"] == 1
+    assert up.json()["error"] == "Model B is not set up on this engine. Pick Model A."
 
 
 def test_territory_still_comes_first(tmp_path):
