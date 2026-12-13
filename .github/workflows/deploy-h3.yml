@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       fetch_models:
-        description: "Also download the ~51 GB of model files into your Modal Volume (CPU only, a few cents; skipped files are not downloaded twice)"
+        description: "Also download the model files into your Modal Volume: ~51 GB, plus ~42 GB for the two hybrid H3 models (CPU only; files already there are not downloaded twice)"
         type: boolean
         default: false
 permissions:
@@ -38,7 +38,33 @@ jobs:
       - name: Deploy (builds the ComfyUI image; the build stops if any node pack fails to load)
         shell: bash   # bash with pipefail, so a failing modal command fails the step even through tee
         run: modal deploy h3_app.py 2>&1 | tee deploy.log
-      - name: Download the model files
+      - name: Model files and Volume size before the download (free, CPU only)
+        if: ${{ inputs.fetch_models }}
+        shell: bash
+        run: modal run h3_app.py::sizes 2>&1 | tee sizes-before.log
+      - name: Download the model files (the original files and the two hybrid H3 models, each hybrid size- and sha256-checked)
         if: ${{ inputs.fetch_models }}
         shell: bash
         run: modal run h3_app.py::fetch 2>&1 | tee fetch.log
+      - name: Model files, hybrid sha256 and Volume size after the download (free, CPU only)
+        if: ${{ inputs.fetch_models }}
+        shell: bash
+        run: modal run h3_app.py::sizes --sha 2>&1 | tee sizes-after.log
+      - name: The app still answers (free, CPU only; the web address must refuse a call without the proxy token)
+        shell: bash
+        run: |
+          modal run h3_app.py::health 2>&1 | tee health.log
+          URL=$(grep -o 'https://[A-Za-z0-9.-]*syok-swap-h3-web[A-Za-z0-9.-]*\.modal\.run' deploy.log | head -1)
+          if [ -n "$URL" ]; then
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/health")
+            echo "GET /health without a proxy token: HTTP $CODE (401 = up and locked)" | tee -a health.log
+            test "$CODE" = "401"
+          else
+            echo "No web address found in the deploy log." | tee -a health.log
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: h3-deploy-logs
+          path: "*.log"
+          if-no-files-found: ignore

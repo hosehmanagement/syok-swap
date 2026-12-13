@@ -4,8 +4,11 @@ Modal account.
 Modal app "syok-swap-h3" with its own two Volumes. Deployed and live-tested (21 Nov 2026, 6 s at 480p); see docs/H3.md
 for what is measured and what is not. The web endpoint (web(), h3_api.py) is the one the Syok router calls.
 
-    modal run h3_app.py::fetch                                 # once: model files into the syok-h3-models Volume (see docs)
-    modal run h3_app.py::new --video v.mp4 --photo p.png --consent yes [--margin normal --start 0 --length 6 --seed 0 --resolution 480p]
+    modal run h3_app.py::fetch                                 # once: model files into the syok-h3-models Volume (see docs);
+                                                               # also the two hybrid H3 models (--models "" to skip them)
+    modal run h3_app.py::sizes [--sha]                         # free: every model file's size (+ hybrid sha256), Volume total
+    modal run h3_app.py::health                                # free: the weights states /health reports, per model
+    modal run h3_app.py::new --video v.mp4 --photo p.png --consent yes [--margin normal --start 0 --length 6 --seed 0 --resolution 480p --model ref2va]
     modal run h3_app.py::check --job <id> [--out check.mp4]    # small GPU: SAM 3.1 mask preview (cyan = regenerated)
     modal run h3_app.py::swap  --job <id> [--out h3.mp4]       # big GPU, the paid step; run it again after an error to RESUME
     modal run h3_app.py::fixfaces --job <id> [--mode photo|mouth] [--out faces.mp4]   # OPTIONAL paid step on the finished swap
@@ -224,7 +227,7 @@ def _stage(job, stage, node_id, timeout_s, failure):
     eng.begin(JOBS, job, stage)
     jobs.commit()
     try:
-        missing = eng.models_missing(MODELS, stage)
+        missing = eng.models_missing(MODELS, stage, eng.stage_model(JOBS, job, stage))
         if missing:
             raise ValueError("Model files are missing on your Modal account: " + ", ".join(missing) + ". Run the fetch step.")
         import swapkit
@@ -275,9 +278,12 @@ def faces_job(job: str):
 
 
 @app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
-def fetch_models(sources: dict):
+def fetch_models(sources: dict, hybrids: list = None):
     """Download each model file straight into the models Volume (huggingface_hub, inside Modal; nothing on any PC).
-    `sources` = {file: {"repo_id", "path_in_repo"?, "revision"?}}. Refuses files without a source: nothing is guessed."""
+    `sources` = {file: {"repo_id", "path_in_repo"?, "revision"?}}. Refuses files without a source: nothing is guessed.
+    `hybrids`: hybrid H3 models to fetch as well (h3_engine.MODEL_CHOICES, e.g. ["hybrid-b25"]); None = none, so /setup
+    keeps downloading only the original files. A hybrid comes from its pinned revision and is size- and sha256-checked
+    before it is put in place."""
     eng = _eng()
     from huggingface_hub import hf_hub_download
     src = eng.resolve_sources(sources)
@@ -302,6 +308,18 @@ def fetch_models(sources: dict):
             shutil.move(str(p), dest)
             models.commit()
             got.append(f"{m['folder']}/{m['file']}")
+        for m, s in eng.alt_downloads(hybrids):       # the hybrids asked for (pinned revision, size, sha256)
+            dest = Path(MODELS) / m["folder"] / m["file"]
+            if dest.is_file():
+                got.append(f"{m['folder']}/{m['file']} (already there)")
+                continue
+            tmp = Path(MODELS) / ".partial"
+            p = Path(hf_hub_download(s["repo_id"], s["path_in_repo"], revision=s["revision"], local_dir=str(tmp)))
+            eng.verify_download(p, s)                # wrong size or sha256: the file is deleted and the fetch fails
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), dest)
+            models.commit()
+            got.append(f"{m['folder']}/{m['file']} (size and sha256 checked)")
         shutil.rmtree(Path(MODELS) / ".partial", ignore_errors=True)
     finally:
         flag.unlink(missing_ok=True)                 # a failed fetch reads as "missing" again, so /setup can retry it
@@ -309,15 +327,34 @@ def fetch_models(sources: dict):
     return got
 
 
-@app.function(image=light, volumes={MODELS: models}, cpu=1, timeout=300)
-def model_sizes():
-    """Size of every expected model file on the Volume (bytes), so a short or missing download is visible."""
+@app.function(image=light, volumes={MODELS: models}, cpu=2, timeout=1800)
+def model_sizes(sha: bool = False):
+    """Size of every expected model file on the Volume (bytes), the hybrids included, so a short or missing download is
+    visible; with sha=True also the sha256 of each hybrid file on the Volume (reads ~21 GB each). volume_bytes = every file
+    on the models Volume added up."""
     eng = _eng()
     models.reload()
-    out = []
-    for m in eng.MODEL_FILES:
+    files = []
+    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES:
         f = Path(MODELS) / m["folder"] / m["file"]
-        out.append((f"{m['folder']}/{m['file']}", f.stat().st_size if f.is_file() else None))
+        row = {"name": f"{m['folder']}/{m['file']}", "bytes": f.stat().st_size if f.is_file() else None}
+        if m.get("model"):
+            want = eng.ALT_MODEL_SOURCES[m["file"]]
+            row.update(model=m["model"], want_bytes=want["size"], want_sha256=want["sha256"])
+            if sha and f.is_file():
+                row["sha256"] = eng.sha256_of(f)
+        files.append(row)
+    volume_bytes = sum(p.stat().st_size for p in Path(MODELS).rglob("*") if p.is_file())
+    return {"files": files, "volume_bytes": volume_bytes}
+
+
+@app.function(image=light, volumes={MODELS: models}, cpu=1, timeout=300)
+def weights_report():
+    """What /health reads, per model: "ready" | "downloading" | "missing" (free, CPU only)."""
+    eng = _eng()
+    models.reload()
+    out = {"app": "syok-swap-h3", "weights": eng.weights_state(MODELS), "faces": eng.weights_state(MODELS, stages=("faces",))}
+    out["models"] = {k: eng.weights_state(MODELS, model=k) for k in eng.MODEL_CHOICES}
     return out
 
 
@@ -328,11 +365,11 @@ def model_missing_faces():
 
 
 @app.function(image=light, volumes={JOBS: jobs}, cpu=2, timeout=600)
-def new_job(video: bytes, photo: bytes, photo_ext: str, consent: str, settings: dict):
+def new_job(video: bytes, photo: bytes, photo_ext: str, consent: str, settings: dict, model: str = "ref2va"):
     eng = _eng()
     import swapkit
     jobs.reload()
-    job = eng.new_h3_job(JOBS, video, photo, photo_ext, consent, swapkit.probe, **settings)
+    job = eng.new_h3_job(JOBS, video, photo, photo_ext, consent, swapkit.probe, model=model, **settings)
     jobs.commit()
     return eng.status(JOBS, job)
 
@@ -393,37 +430,62 @@ def web():
 
     return h3_api.build_h3_app(JOBS, check_job.spawn, swap_job.spawn, lambda: fetch_models.spawn({}), weights_state,
                                before_read=reload, after_write=jobs.commit, spawn_faces=faces_job.spawn,
-                               faces_weights_state=faces_weights_state)
+                               faces_weights_state=faces_weights_state,
+                               model_weights_state=lambda m: eng.weights_state(MODELS, model=m),
+                               spawn_model_weights=lambda m: fetch_models.spawn({}, [m]))
 
 
 # ---------------------------------------------------------------- local entry points
 
 @app.local_entrypoint()
-def fetch(sources: str = ""):
+def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20"):
     """--sources (optional): a JSON file {file: {"repo_id": "owner/name", "path_in_repo": "...", "revision": "..."}} that
-    overrides the verified sources built into h3_engine.MODEL_SOURCES. Without it the built-in sources are used."""
+    overrides the verified sources built into h3_engine.MODEL_SOURCES. Without it the built-in sources are used.
+    --models: the hybrid H3 models to fetch too (comma separated; "" = none). Default: both hybrids (about 42 GB)."""
     override = json.loads(Path(sources).read_text()) if sources else {}
-    print("\n".join(fetch_models.remote(override)))
+    chosen = [m.strip() for m in models.split(",") if m.strip()]
+    print("\n".join(fetch_models.remote(override, chosen)))
 
 
 @app.local_entrypoint()
-def sizes():
+def sizes(sha: bool = False):
+    """Every model file's size (and with --sha the sha256 of each hybrid on the Volume), plus the whole Volume's size."""
+    r = model_sizes.remote(sha)
     total = 0
-    for name, n in model_sizes.remote():
-        print(f"{name}: {'MISSING' if n is None else f'{n / 1e9:.2f} GB'}")
+    for row in r["files"]:
+        n = row["bytes"]
+        line = f"{row['name']}: {'MISSING' if n is None else f'{n} bytes ({n / 1e9:.2f} GB)'}"
+        if row.get("model"):
+            line += f" [model {row['model']}; expected {row['want_bytes']} bytes, size {'OK' if n == row['want_bytes'] else 'NOT OK'}"
+            if "sha256" in row:
+                line += f"; sha256 {row['sha256']} {'OK' if row['sha256'] == row['want_sha256'] else 'NOT OK'}"
+            line += "]"
+        print(line)
         total += n or 0
-    print(f"total {total / 1e9:.1f} GB")
+    print(f"model files total {total} bytes ({total / 1e9:.1f} GB)")
+    print(f"VOLUME syok-h3-models total {r['volume_bytes']} bytes ({r['volume_bytes'] / 1e9:.2f} GB)")
+    bad = [row["name"] for row in r["files"] if row.get("model") and row["bytes"] is not None
+           and (row["bytes"] != row["want_bytes"] or ("sha256" in row and row["sha256"] != row["want_sha256"]))]
+    if bad:
+        raise SystemExit("Wrong size or sha256: " + ", ".join(bad))
+
+
+@app.local_entrypoint()
+def health():
+    """Free check (CPU only): the same weights states /health reports, for the original model, Fix faces and each model."""
+    print(json.dumps(weights_report.remote(), indent=1))
 
 
 @app.local_entrypoint()
 def new(video: str, photo: str, consent: str = "", margin: str = "normal", start: float = 0.0, length: float = 0.0,
         seed: int = 0, resolution: str = "480p", role: str = "", target: str = "person", hat_fix: bool = False,
-        no_lip_sync: bool = False, motion: int = 512, clip_seconds: float = 6.0):
+        no_lip_sync: bool = False, motion: int = 512, clip_seconds: float = 6.0, model: str = "ref2va"):
+    """--model: the H3 model (ref2va = the original, hybrid-b25, hybrid-b20); the job keeps it for the swap and Fix faces."""
     if consent != "yes":
         raise SystemExit("Only use photos and videos of people who agreed to it (or fictional characters). Re-run with --consent yes.")
     settings = dict(margin=margin, start=start, length=length, seed=seed, resolution=resolution, role=role, target=target,
                     hat_fix=hat_fix, no_lip_sync=no_lip_sync, motion=motion, clip_seconds=clip_seconds)
-    st = new_job.remote(Path(video).read_bytes(), Path(photo).read_bytes(), Path(photo).suffix, consent, settings)
+    st = new_job.remote(Path(video).read_bytes(), Path(photo).read_bytes(), Path(photo).suffix, consent, settings, model)
     print(json.dumps(st, indent=1))
     print(f"Next: modal run h3_app.py::check --job {st['job']}")
 

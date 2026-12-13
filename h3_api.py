@@ -17,15 +17,19 @@ Routes:
     GET    /health          -> {"ok", "app": "syok-swap-h3", "version", "engine", "weights", "label", "territory",
                                 "limits", "resolutions", "margins"}
     POST   /setup           starts the model download if files are missing -> {"weights": "downloading" | "ready"}
-    POST   /swap            multipart: video, photo, consent=yes, territory=yes, margin, resolution, start, length
-                            -> {"job", "estimate"}; the mask check starts at once (small GPU)
-    GET    /status/{job}    -> h3_engine.status(...) plus "estimate"
+    POST   /swap?model=M    multipart: video, photo, consent=yes, territory=yes, margin, resolution, start, length
+                            -> {"job", "estimate"}; the mask check starts at once (small GPU). M (query parameter, optional)
+                            is the H3 model: ref2va (the original, the default), hybrid-b25 or hybrid-b20 (h3_engine
+                            MODEL_CHOICES); anything else is a 400. It is a query parameter so the router can check it
+                            without reading the multipart body it streams through; a form field "model" is never read.
+                            A hybrid whose file is not on the Volume yet: 409, and its download (CPU only) starts once.
+    GET    /status/{job}    -> h3_engine.status(...) (with "model") plus "estimate"
     GET    /mask/{job}      -> check.mp4 (video/mp4) once the mask check is ready (409 before)
     POST   /generate/{job}  the PAID step (big GPU) -> {"state": "queued", "resume": bool}
-    GET    /result/{job}    -> h3.mp4 (video/mp4), 409 until done
-    POST   /fixfaces/{job}  json {"mode": "photo" | "mouth"} (default "photo"): the optional PAID Fix faces run on the
-                            finished swap (big GPU) -> {"state": "queued"}. Opt-in only: never started by anything else.
-    GET    /faces/{job}     -> faces.mp4 (video/mp4), 409 until done
+    GET    /result/{job}    -> h3.mp4 (video/mp4), 409 until done; header X-Syok-H3-Model = the job's model
+    POST   /fixfaces/{job}  json {"mode": "photo" | "mouth", "model"?} (default "photo"; no model = the swap's model): the
+                            optional PAID Fix faces run on the finished swap (big GPU) -> {"state": "queued"}. Opt-in only.
+    GET    /faces/{job}     -> faces.mp4 (video/mp4), 409 until done; header X-Syok-H3-Model = the model Fix faces used
     DELETE /job/{job}       -> {"deleted": true} (the swap and the Fix faces result go with the job)
 
 Fix faces licence note (shown to the user by the web card too): it uses the InsightFace buffalo_l face model, licensed for
@@ -50,6 +54,16 @@ TICK_ERROR = "Tick '" + terr.TERRITORY_CONSENT_TEXT + "' to use " + terr.ENGINE_
 FACES_DOWNLOADING = ("The Fix faces model files (about 0.5 GB) are downloading to your Modal account. Try again in a few "
                      "minutes.")
 FACES_UNAVAILABLE = "Fix faces is not set up on this engine."
+MODEL_HEADER = "X-Syok-H3-Model"
+
+
+def model_downloading(model):
+    return (f"The {h3.model_label(model)} model file (about 21 GB) is not on your Modal account yet. Its download has started "
+            "(CPU only, no GPU). Try again in about half an hour, or pick Original (MiniMax ref2va).")
+
+
+def model_unavailable(model):
+    return f"The {h3.model_label(model)} model is not set up on this engine. Pick Original (MiniMax ref2va)."
 
 # What one live run measured (contract / docs/H3.md): the mask check took about 17 minutes on a cold L4, and a 6 s clip at
 # 480p swapped in about 3 minutes on an L40S. Only that one data point exists, so other resolutions get no swap time.
@@ -83,11 +97,14 @@ def estimate(request, clips):
 
 
 def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, before_read=lambda: None,
-                 after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None):
+                 after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None,
+                 model_weights_state=None, spawn_model_weights=None):
     """`spawn_check(job)` / `spawn_swap(job)` / `spawn_faces(job)` start the GPU steps, `spawn_weights()` starts the model
-    download (it fetches every missing file, the Fix faces ones included), `weights_state()` and `faces_weights_state()`
-    -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files). `probe(path)` reads the video
-    (swapkit.probe by default). Without `spawn_faces` the Fix faces routes answer 501."""
+    download (it fetches every missing file, the Fix faces ones included, never the hybrids), `weights_state()` and
+    `faces_weights_state()` -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files).
+    `model_weights_state(model)` / `spawn_model_weights(model)`: the same for one hybrid H3 model file; without them only
+    the original model (ref2va) is offered. `probe(path)` reads the video (swapkit.probe by default). Without `spawn_faces`
+    the Fix faces routes answer 501."""
     from fastapi import FastAPI, File, Form, Header, Request, UploadFile
     from fastapi.responses import FileResponse, JSONResponse
 
@@ -96,6 +113,26 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         probe = swapkit.probe
 
     app = FastAPI(title="Syok Swap H3", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def need_model(model):
+        """A hybrid must be on the Volume: else 409, and a missing one starts its own download (once; files already there
+        are never downloaded twice). The original model is covered by weights_state / faces_weights_state."""
+        if model == h3.DEFAULT_MODEL:
+            return
+        if model_weights_state is None or spawn_model_weights is None:
+            raise tsvc.JobError(model_unavailable(model), 409)
+        state = model_weights_state(model)
+        if state == "ready":
+            return
+        if state == "missing":
+            spawn_model_weights(model)
+        raise tsvc.JobError(model_downloading(model), 409)
+
+    def model_query(request):
+        values = request.query_params.getlist("model")
+        if len(values) > 1:
+            raise tsvc.JobError(h3.MODEL_ERROR)
+        return h3.normalize_model(values[0] if values else None)
 
     @app.exception_handler(tsvc.JobError)
     async def _job_error(request, exc):
@@ -125,7 +162,7 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"weights": state}
 
     @app.post("/swap")
-    async def swap(video: UploadFile = File(...), photo: UploadFile = File(...), consent: str = Form(""),
+    async def swap(request: Request, video: UploadFile = File(...), photo: UploadFile = File(...), consent: str = Form(""),
                    territory: str = Form(""), margin: str = Form("normal"), resolution: str = Form(h3.DEFAULT_RESOLUTION),
                    start: str = Form("0"), length: str = Form("0"), x_syok_country: str = Header(None)):
         # The licence gate comes first: nothing is read, stored or started for a refused country.
@@ -134,12 +171,14 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
             raise TerritoryRefused("tick box not ticked")
         if consent != "yes":
             raise tsvc.JobError(CONSENT_ERROR, 422)
+        model = model_query(request)                                  # allow-list (400) before anything is stored
         before_read()
         if weights_state() != "ready":
             raise tsvc.JobError("One-time setup is not finished: the model files are not on your Modal account yet.", 409)
+        need_model(model)
         record = terr.make_territory_record(country, territory)       # raises PermissionError only if a check above was skipped
         job = h3.new_h3_job(root, await video.read(), await photo.read(), Path(photo.filename or "").suffix, consent, probe,
-                            margin=margin, resolution=resolution, start=start, length=length)
+                            model=model, margin=margin, resolution=resolution, start=start, length=length)
         d = tsvc.job_dir(root, job)
         meta = tsvc.read_meta(d)
         meta.update(h3_territory="yes", country=country, territory_record=record)
@@ -183,7 +222,9 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     @app.get("/result/{job}")
     def result(job: str):
         before_read()
-        return FileResponse(h3.result_path(root, job, "swap"), media_type="video/mp4", filename=f"syok-h3-{job}.mp4")
+        path = h3.result_path(root, job, "swap")
+        return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-{job}.mp4",
+                            headers={MODEL_HEADER: h3.stage_model(root, job, "swap")})
 
     @app.post("/fixfaces/{job}")
     async def fixfaces(job: str, request: Request, x_syok_country: str = Header(None)):
@@ -200,12 +241,14 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
             raise tsvc.JobError("Send JSON like {\"mode\": \"photo\"}.")
         before_read()
         _, mode, _ = h3.check_faces_start(root, job, body.get("mode"))     # 404 / 409 / 400, nothing written yet
+        model = h3.faces_model(root, job, body.get("model"))                # no model = the swap's; junk = 400
         state = faces_weights_state()
         if state != "ready":
             if state == "missing":
                 spawn_weights()
             raise tsvc.JobError(FACES_DOWNLOADING, 409)
-        h3.start_faces(root, job, mode)
+        need_model(model)
+        h3.start_faces(root, job, mode, model)
         after_write()
         try:
             spawn_faces(job)
@@ -218,7 +261,9 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     @app.get("/faces/{job}")
     def faces(job: str):
         before_read()
-        return FileResponse(h3.result_path(root, job, "faces"), media_type="video/mp4", filename=f"syok-h3-faces-{job}.mp4")
+        path = h3.result_path(root, job, "faces")
+        return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-faces-{job}.mp4",
+                            headers={MODEL_HEADER: h3.stage_model(root, job, "faces")})
 
     @app.delete("/job/{job}")
     def delete(job: str):

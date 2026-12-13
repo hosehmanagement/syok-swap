@@ -14,7 +14,7 @@ Replace the person in a video with a character from **one photo**. Open, self-ho
 
 ```
 pip install modal && modal token new
-modal run h3_app.py::fetch                                   # once, about 51 GB of model files into a Modal Volume
+modal run h3_app.py::fetch                                   # once, about 51 GB of model files into a Modal Volume (+ ~42 GB: the two hybrid H3 models, docs/H3.md)
 modal run h3_app.py::new   --video clip.mp4 --photo face.png --consent yes --length 6
 modal run h3_app.py::check --job <id printed above>          # small GPU: mask preview (cyan = regenerated)
 modal run h3_app.py::swap  --job <id>                        # big GPU, the paid step

@@ -125,6 +125,81 @@ MODEL_SOURCES = {
 }
 OFFICIAL_URL_HOSTS = ("dl.fbaipublicfiles.com",)     # the only non-Hugging-Face host a built-in source may use
 
+# ---------------------------------------------------------------- model choice (the H3 diffusion model a job loads)
+# "ref2va" is the original file above (the default: a job without a choice runs exactly as before). The two hybrids are
+# smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models (licence "other": it inherits the MiniMax H3 Community License, so the same
+# Excluded Territories apply and the same territory gate covers them). Checked on 14 Dec 2026 (see docs/H3.md, "Model choice"):
+#   - built from the pruned int8-convrot fl2va and ref2va bases: fl2va weights everywhere except the per-block adaln_proj of
+#     the later blocks (b25: blocks 25-49, b20: blocks 20-49), which come from ref2va;
+#   - safetensors headers read with HTTP Range requests (no download): the same 932 tensors, names, dtypes, shapes and data
+#     offsets as minimax_h3_ref2va_pruned_int8_convrot.safetensors, the same comfy_quant layer configs
+#     ({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}); the only header difference is an empty
+#     "__metadata__" ({}), which ComfyUI v0.41.2 reads the same as none. So UNETLoader loads them the same way.
+#   - size and sha256 below = the Hub API's LFS size / sha256 at the pinned revision; fetch checks both after the download.
+# The quality claims (b25: sharper picture and sound; b20: stronger reference likeness) are the author's own, subjective.
+DEFAULT_MODEL = "ref2va"
+DIFFUSION_LOADER_TITLE = "H3 Diffusion Model"           # the one UNETLoader in simple.api.json (node 15) and face.api.json (13)
+BASE_DIFFUSION_FILE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+HYBRID_REPO = "smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models"
+HYBRID_REVISION = "a36feb17fbd1f20ff4bdd509ccd07e2b7b585a38"
+MODEL_CHOICES = {
+    "ref2va": {"file": BASE_DIFFUSION_FILE, "label": "Original (MiniMax ref2va)"},
+    "hybrid-b25": {"file": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+                   "label": "Hybrid \u2014 sharper picture & sound (b25)"},
+    "hybrid-b20": {"file": "minimax_h3_hybrid_fl2va_ref2va_b20-49-int8.safetensors",
+                   "label": "Hybrid \u2014 stronger likeness (b20)"},
+}
+ALT_MODEL_FILES = [{"folder": "diffusion_models", "file": v["file"], "for": ("swap", "faces"), "model": k}
+                   for k, v in MODEL_CHOICES.items() if k != DEFAULT_MODEL]
+ALT_MODEL_SOURCES = {
+    "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors": {
+        "repo_id": HYBRID_REPO, "path_in_repo": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+        "revision": HYBRID_REVISION, "size": 20970379632,
+        "sha256": "a629cfea8d89a071b140c6e1935dc9a23e72de6badc18975a2bb9e6d1423d76d"},
+    "minimax_h3_hybrid_fl2va_ref2va_b20-49-int8.safetensors": {
+        "repo_id": HYBRID_REPO, "path_in_repo": "minimax_h3_hybrid_fl2va_ref2va_b20-49-int8.safetensors",
+        "revision": HYBRID_REVISION, "size": 20970379632,
+        "sha256": "8320246da06e5aae94988dc1ab336b19ebf2491b4393a330fb33bafca39f9d9a"},
+}
+MODEL_ERROR = "Model must be ref2va, hybrid-b25 or hybrid-b20."
+
+
+def normalize_model(value):
+    """None or "" = the original (ref2va). Only the exact allow-listed names are accepted; anything else is a 400."""
+    if value is None or value == "":
+        return DEFAULT_MODEL
+    if not isinstance(value, str) or value not in MODEL_CHOICES:
+        raise JobError(MODEL_ERROR)
+    return value
+
+
+def model_label(model):
+    return MODEL_CHOICES[normalize_model(model)]["label"]
+
+
+def model_files(model=DEFAULT_MODEL):
+    """The files a job with this model needs: MODEL_FILES with the original diffusion file swapped for the chosen one."""
+    model = normalize_model(model)
+    if model == DEFAULT_MODEL:
+        return list(MODEL_FILES)
+    alt = [m for m in ALT_MODEL_FILES if m["model"] == model]
+    return [m for m in MODEL_FILES if m["file"] != BASE_DIFFUSION_FILE] + alt
+
+
+def alt_downloads(models):
+    """[(file entry, source)] for the hybrid models asked for (None or [] = none; "ref2va" is a base file, not listed here).
+    Every source must carry a pinned revision, its exact size and its sha256, or nothing is downloaded."""
+    wanted = [normalize_model(m) for m in (models or [])]
+    out = []
+    for m in ALT_MODEL_FILES:
+        if m["model"] not in wanted:
+            continue
+        s = ALT_MODEL_SOURCES.get(m["file"]) or {}
+        if not (s.get("revision") and s.get("size") and s.get("sha256") and s.get("repo_id")):
+            raise ValueError(f"{m['file']}: a hybrid source needs a pinned revision, size and sha256.")
+        out.append((m, s))
+    return out
+
 
 # ---------------------------------------------------------------- graph helpers (port of lib/simple.ts)
 
@@ -280,9 +355,27 @@ def bind_inputs(graph, video_node, video_name, picture_node=None, picture_name=N
     return graph
 
 
-def swap_graph(s, video_name, picture_name, source=None):
-    """Everything the swap submits: pruned, section set, files bound."""
-    g = prune_simple(source or load_workflow("simple"), s)
+def set_model(source, model):
+    """The graph with the chosen H3 diffusion model: only the unet_name of the ONE UNETLoader titled "H3 Diffusion Model"
+    changes. That loader must still name the original file (the bundled export); anything else is refused, never guessed.
+    The source graph is not modified."""
+    file = MODEL_CHOICES[normalize_model(model)]["file"]
+    graph = copy.deepcopy(source)
+    ids = [nid for nid, n in graph.items() if n.get("class_type") == "UNETLoader"
+           and (n.get("_meta") or {}).get("title") == DIFFUSION_LOADER_TITLE]
+    others = [nid for nid, n in graph.items() if n.get("class_type") == "UNETLoader"]
+    if len(ids) != 1 or len(others) != 1:
+        raise ValueError(f"Expected one {DIFFUSION_LOADER_TITLE} loader (UNETLoader) in the workflow, found {len(others)}.")
+    inputs = graph[ids[0]]["inputs"]
+    if inputs.get("unet_name") != BASE_DIFFUSION_FILE:
+        raise ValueError(f"The {DIFFUSION_LOADER_TITLE} loader does not load the original file; refusing to change it.")
+    inputs["unet_name"] = file
+    return graph
+
+
+def swap_graph(s, video_name, picture_name, source=None, model=DEFAULT_MODEL):
+    """Everything the swap submits: pruned, section set, files bound, the chosen H3 model on the loader."""
+    g = set_model(prune_simple(source or load_workflow("simple"), s), model)
     set_section(g, NODES["video"], s["start"], s["length"])
     return bind_inputs(g, NODES["video"], video_name, NODES["picture"], picture_name)
 
@@ -342,10 +435,11 @@ def posix_model_names(graph):
     return graph
 
 
-def face_graph(style, seed, video_name, picture_name, chunk_seconds=FACE_CHUNK_SECONDS["default"], source=None):
-    """Everything Fix faces submits: pruned, detector names for Linux, files bound. The whole finished video is fixed (the
-    swap result already is the chosen part), so the loader keeps the export's skip 0 / cap 0."""
-    g = posix_model_names(prune_face(source or load_workflow("face"), style, seed, chunk_seconds))
+def face_graph(style, seed, video_name, picture_name, chunk_seconds=FACE_CHUNK_SECONDS["default"], source=None,
+               model=DEFAULT_MODEL):
+    """Everything Fix faces submits: pruned, detector names for Linux, files bound, the chosen H3 model on the loader. The
+    whole finished video is fixed (the swap result already is the chosen part), so the loader keeps the export's skip 0 / cap 0."""
+    g = set_model(posix_model_names(prune_face(source or load_workflow("face"), style, seed, chunk_seconds)), model)
     return bind_inputs(g, node_by_title(g, FACE_VIDEO), video_name, node_by_title(g, FACE_PICTURE), picture_name)
 
 
@@ -501,9 +595,11 @@ def add_silent_audio(path, probe, run=subprocess.run):
     return True
 
 
-def new_h3_job(root, video, photo, photo_ext, consent, probe, **settings):
-    """Store the source video and the new person's photo, freeze the settings, return the job id. Nothing runs yet.
-    `probe(path) -> {"duration": seconds, ...}` reads the video (swapkit.probe in production; a fake in tests)."""
+def new_h3_job(root, video, photo, photo_ext, consent, probe, model=DEFAULT_MODEL, **settings):
+    """Store the source video and the new person's photo, freeze the settings and the H3 model choice (meta["model"]),
+    return the job id. Nothing runs yet. `probe(path) -> {"duration": seconds, ...}` reads the video (swapkit.probe in
+    production; a fake in tests)."""
+    model = normalize_model(model)
     s = normalize_settings(**settings)
     job = tsvc.new_job(root, video, photo, photo_ext, consent, video_name=VIDEO_NAME,
                        meta={"kind": KIND, "engine": "minimax-h3", "prepare": {"state": "idle"}})
@@ -518,7 +614,7 @@ def new_h3_job(root, video, photo, photo_ext, consent, probe, **settings):
         s["start"], s["length"] = plan_section(duration, s["start"], s["length"])
         add_silent_audio(d / VIDEO_NAME, probe)
         meta = tsvc.read_meta(d)
-        meta.update(request=s, duration=duration, clips=clip_count(s["length"], s["clip_seconds"]),
+        meta.update(request=s, model=model, duration=duration, clips=clip_count(s["length"], s["clip_seconds"]),
                     check={"state": "idle"}, swap={"state": "idle", "attempts": 0}, faces=dict(IDLE_FACES))
         tsvc.write_meta(d, meta)
     except Exception:
@@ -582,14 +678,35 @@ def check_faces_start(root, job, mode=DEFAULT_FACE_STYLE):
     return d, mode, faces
 
 
-def start_faces(root, job, mode=DEFAULT_FACE_STYLE):
+def job_model(meta):
+    """The H3 model a job was made with. Jobs made before the choice existed have none: the original (ref2va)."""
+    return normalize_model(meta.get("model"))
+
+
+def faces_model(root, job, value=None):
+    """The model Fix faces will load: the one given (allow-listed, else 400) or, by default, the swap's own."""
+    _, meta = _h3_meta(root, job)
+    return job_model(meta) if value is None or value == "" else normalize_model(value)
+
+
+def stage_model(root, job, stage):
+    """The model a stage loads (the mask check loads none, so it reads as the job's model)."""
+    _, meta = _h3_meta(root, job)
+    if stage == "faces":
+        return normalize_model((meta.get("faces") or {}).get("model") or job_model(meta))
+    return job_model(meta)
+
+
+def start_faces(root, job, mode=DEFAULT_FACE_STYLE, model=None):
     """Queue the optional paid Fix faces step on the finished swap. Allowed from "idle" or after an "error" (it then runs
     again from the start: there are no checkpoints). Refused before the swap is done, while queued or running, and once done
-    (no double billing). `mode` is "photo" (Match the photo) or "mouth" (Follow the mouth). Returns True when it is a retry."""
+    (no double billing). `mode` is "photo" (Match the photo) or "mouth" (Follow the mouth). `model`: None = the swap's model.
+    Returns True when it is a retry."""
     d, mode, faces = check_faces_start(root, job, mode)
+    model = faces_model(root, job, model)
     state, attempts = faces.get("state", "idle"), int(faces.get("attempts", 0))
     retry = state == "error" and attempts > 0
-    tsvc.set_stage(d, "faces", state="queued", message=None, mode=mode, attempts=attempts + 1, resume=retry,
+    tsvc.set_stage(d, "faces", state="queued", message=None, mode=mode, model=model, attempts=attempts + 1, resume=retry,
                    started=time.time())
     return retry
 
@@ -630,7 +747,7 @@ def _expire_stuck(d, meta, now):
 def status(root, job, now=None):
     d, _ = _h3_meta(root, job)
     m = _expire_stuck(d, tsvc.read_meta(d), time.time() if now is None else now)
-    return {"job": job, "engine": m.get("engine"), "check": m["check"], "swap": m["swap"],
+    return {"job": job, "engine": m.get("engine"), "model": job_model(m), "check": m["check"], "swap": m["swap"],
             "faces": m.get("faces") or dict(IDLE_FACES), "request": m["request"],
             "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS}
 
@@ -671,11 +788,12 @@ def graph_for(root, job, stage):
     video_name, picture_name = stage_inputs(d, meta)
     s = meta["request"]
     if stage == "faces":
-        g = face_graph((meta.get("faces") or {}).get("mode", DEFAULT_FACE_STYLE), s["seed"], stage_swapped(d), picture_name)
+        g = face_graph((meta.get("faces") or {}).get("mode", DEFAULT_FACE_STYLE), s["seed"], stage_swapped(d), picture_name,
+                       model=stage_model(root, job, "faces"))
     elif stage == "check":
         g = check_graph(s, video_name)
     else:
-        g = swap_graph(s, video_name, picture_name)
+        g = swap_graph(s, video_name, picture_name, model=job_model(meta))
     (d / f"graph_{stage}.json").write_text(json.dumps(g, indent=1))
     return g
 
@@ -727,9 +845,10 @@ def newest_mp4(folder, since=0.0):
     return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
 
 
-def models_missing(models_dir, stage):
-    """Model files a stage needs that are not in the models Volume yet: ["folder/file", ...]."""
-    return [f"{m['folder']}/{m['file']}" for m in MODEL_FILES
+def models_missing(models_dir, stage, model=DEFAULT_MODEL):
+    """Model files a stage needs that are not in the models Volume yet: ["folder/file", ...]. `model` picks the H3 diffusion
+    file (the original by default)."""
+    return [f"{m['folder']}/{m['file']}" for m in model_files(model)
             if stage in m["for"] and not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
 
 
@@ -794,13 +913,14 @@ FETCH_FLAG = ".h3-fetch-started"            # in the models Volume root while h3
 FETCH_STALE_SECONDS = 4 * 3600 + 300        # fetch_models' Modal timeout plus a margin: a flag older than this is a dead fetch
 
 
-def weights_state(models_dir, now=None, stale=FETCH_STALE_SECONDS, stages=("swap", "check")):
+def weights_state(models_dir, now=None, stale=FETCH_STALE_SECONDS, stages=("swap", "check"), model=DEFAULT_MODEL):
     """"ready" | "downloading" | "missing" for the H3 model files (the web API's /health and /setup).
     ready = no file is missing for any of `stages` (models_missing; the swap and the check by default, so the optional
     Fix faces files never hold up a swap; POST /fixfaces asks with stages=("faces",)). downloading = files are missing but a fetch wrote its
     start flag less than `stale` seconds ago. Anything else (no flag, unreadable flag, a fetch that died) is missing,
-    so /setup can start the fetch again; files already on the Volume are not downloaded twice."""
-    if not any(models_missing(models_dir, st) for st in stages):
+    so /setup can start the fetch again; files already on the Volume are not downloaded twice. `model` = which H3 diffusion
+    file counts (the original by default, so a missing hybrid never holds up an original-model swap)."""
+    if not any(models_missing(models_dir, st, model) for st in stages):
         return "ready"
     flag = Path(models_dir) / FETCH_FLAG
     if flag.is_file():
