@@ -1,0 +1,242 @@
+{
+ "1": {
+  "inputs": {
+   "image": "start.png"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "Start picture"
+  }
+ },
+ "2": {
+  "inputs": {
+   "image": "end.png"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "End picture"
+  }
+ },
+ "3": {
+  "inputs": {
+   "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  },
+  "class_type": "UNETLoader",
+  "_meta": {
+   "title": "H3 first-and-last-frame model"
+  }
+ },
+ "4": {
+  "inputs": {
+   "model": [
+    "3",
+    0
+   ],
+   "lora_name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+   "strength_model": 1
+  },
+  "class_type": "LoraLoaderModelOnly",
+  "_meta": {
+   "title": "Turbo LoRA (8 steps)"
+  }
+ },
+ "5": {
+  "inputs": {
+   "clip_name": "qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+   "type": "minimax",
+   "device": "default"
+  },
+  "class_type": "CLIPLoader",
+  "_meta": {
+   "title": "H3 Text Encoder"
+  }
+ },
+ "6": {
+  "inputs": {
+   "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+  },
+  "class_type": "VAELoader",
+  "_meta": {
+   "title": "Video VAE"
+  }
+ },
+ "7": {
+  "inputs": {
+   "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+  },
+  "class_type": "VAELoader",
+  "_meta": {
+   "title": "Audio VAE"
+  }
+ },
+ "8": {
+  "inputs": {
+   "clip": [
+    "5",
+    0
+   ],
+   "vae": [
+    "6",
+    0
+   ],
+   "prompt": "",
+   "width": 864,
+   "height": 480,
+   "length": 124,
+   "first_frame": [
+    "1",
+    0
+   ],
+   "last_frame": [
+    "2",
+    0
+   ]
+  },
+  "class_type": "MiniMaxH3ImageToVideo",
+  "_meta": {
+   "title": "First and last frame"
+  }
+ },
+ "9": {
+  "inputs": {
+   "noise_seed": 0
+  },
+  "class_type": "RandomNoise",
+  "_meta": {
+   "title": "Seed"
+  }
+ },
+ "10": {
+  "inputs": {
+   "sampler_name": "res_multistep"
+  },
+  "class_type": "KSamplerSelect",
+  "_meta": {
+   "title": "Sampler"
+  }
+ },
+ "11": {
+  "inputs": {
+   "model": [
+    "4",
+    0
+   ],
+   "scheduler": "simple",
+   "steps": 8,
+   "denoise": 1
+  },
+  "class_type": "BasicScheduler",
+  "_meta": {
+   "title": "Schedule"
+  }
+ },
+ "12": {
+  "inputs": {
+   "model": [
+    "4",
+    0
+   ],
+   "conditioning": [
+    "8",
+    0
+   ]
+  },
+  "class_type": "BasicGuider",
+  "_meta": {
+   "title": "Guider"
+  }
+ },
+ "13": {
+  "inputs": {
+   "noise": [
+    "9",
+    0
+   ],
+   "guider": [
+    "12",
+    0
+   ],
+   "sampler": [
+    "10",
+    0
+   ],
+   "sigmas": [
+    "11",
+    0
+   ],
+   "latent_image": [
+    "8",
+    1
+   ]
+  },
+  "class_type": "SamplerCustomAdvanced",
+  "_meta": {
+   "title": "Sample video + audio"
+  }
+ },
+ "14": {
+  "inputs": {
+   "samples": [
+    "13",
+    0
+   ],
+   "vae": [
+    "6",
+    0
+   ]
+  },
+  "class_type": "VAEDecode",
+  "_meta": {
+   "title": "Decode video"
+  }
+ },
+ "15": {
+  "inputs": {
+   "samples": [
+    "13",
+    0
+   ],
+   "vae": [
+    "7",
+    0
+   ]
+  },
+  "class_type": "VAEDecodeAudio",
+  "_meta": {
+   "title": "Decode audio"
+  }
+ },
+ "16": {
+  "inputs": {
+   "images": [
+    "14",
+    0
+   ],
+   "fps": 24,
+   "audio": [
+    "15",
+    0
+   ]
+  },
+  "class_type": "CreateVideo",
+  "_meta": {
+   "title": "Video with sound"
+  }
+ },
+ "17": {
+  "inputs": {
+   "video": [
+    "16",
+    0
+   ],
+   "filename_prefix": "film/h3",
+   "format": "mp4",
+   "format.codec": "h264"
+  },
+  "class_type": "SaveVideo",
+  "_meta": {
+   "title": "Film clip"
+  }
+ }
+}
