@@ -24,7 +24,7 @@ def test_idle_default_is_60_seconds():
 
 def test_each_gpu_job_pins_the_idle_shutdown():
     fns = _gpu_functions()
-    for name in ("check_job", "swap_job", "faces_job"):
+    for name in ("check_job", "swap_job", "faces_job", "film_job"):
         assert name in fns, name
         assert "gpu" in fns[name], f"{name} should be a GPU function"
         assert fns[name].get("scaledown_window") == "GPU_IDLE_SECONDS", f"{name} must pin scaledown_window"
@@ -33,5 +33,5 @@ def test_each_gpu_job_pins_the_idle_shutdown():
 def test_no_other_function_holds_a_gpu_and_web_is_cpu():
     fns = _gpu_functions()
     gpu = sorted(n for n, kw in fns.items() if "gpu" in kw)
-    assert gpu == ["check_job", "faces_job", "swap_job"], gpu
+    assert gpu == ["check_job", "faces_job", "film_job", "swap_job"], gpu
     assert "gpu" not in fns["web"] and fns["web"].get("cpu") == "2"

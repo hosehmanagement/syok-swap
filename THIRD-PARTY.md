@@ -19,3 +19,7 @@
   - `sam_vit_b_01ec64.pth` from Meta's segment-anything (Apache-2.0), downloaded from the official
     `dl.fbaipublicfiles.com` URL and checked against its sha256.
   - Because of the `buffalo_l` and AGPL terms, Fix faces is never automatic: the user starts it, and the web card says so.
+- Film clip job (`workflows/film/film.api.json`): node chain and settings follow ComfyUI's official template
+  `video_minimax_h3_i2v.json` (Comfy-Org/workflow_templates, MIT, Copyright (c) Comfy Org). It loads MiniMax H3's
+  first-and-last-frame weights and the lightx2v turbo LoRA (both from Comfy-Org/MiniMax-H3, MiniMax H3 Community License).
+  Details: `workflows/film/README.md`.

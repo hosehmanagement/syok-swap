@@ -27,6 +27,9 @@ a checkpoint there, keyed by the Swap Plan's run name, which depends on the inpu
 after an error (same files, same settings) therefore continues from the last finished clip (openjutsu README: "Running the
 same inputs again resumes from the last finished clip"). The settings are frozen at upload, so a resume cannot change them.
 
+A film job (meta["task"] == "film": start picture, optional end picture, one sentence -> a clip) uses the "swap" stage for its
+one paid run and writes h3.mp4; it has no mask check or Fix faces. Its files: start.png, end.png, h3.mp4, graph_swap.json.
+
 Files:  raw.mp4 (source video)  ref.<ext> (new person)  comfy_in/ (ComfyUI input folder)  comfy_out/ (outputs + checkpoints)
         check.mp4 (mask check preview)  h3.mp4 (swap result)  faces.mp4 (Fix faces result)
         graph_check.json / graph_swap.json / graph_faces.json (the exact graph submitted)
@@ -42,7 +45,11 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
+
+import cv2
+import numpy as np
 
 import texture_service as tsvc
 from texture_service import JobError
@@ -559,6 +566,166 @@ def plan_section(duration, start, length):
     return round(start, 3), round(length, 3)
 
 
+# ---------------------------------------------------------------- film job (start picture, optional end picture, one sentence)
+# MiniMax H3's first-and-last-frame model (fl2va) through ComfyUI's own nodes (MiniMaxH3ImageToVideo and core samplers), no
+# custom node pack. The graph and where each part comes from: workflows/film/. Text encoder and both VAEs are the files the
+# swap already uses. The two film files come from a pinned revision of Comfy-Org/MiniMax-H3 (licence "other": the MiniMax H3
+# Community License, so the same Excluded Territories and the same territory gate), with size and sha256 (= the Hub API's LFS
+# values at that revision, read 26 Dec 2026) checked after the download.
+# The turbo LoRA is the official template's own "turbo_mode" (8 steps instead of 20), chosen so a paid run is shorter.
+
+FILM_WORKFLOW = Path(__file__).resolve().parent / "workflows" / "film" / "film.api.json"
+FILM_FETCH_FLAG = ".h3-film-fetch-started"     # in the models Volume root while h3_app.fetch_film_models runs
+FILM_DIFFUSION_FILE = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+FILM_LORA_FILE = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
+FILM_REPO = "Comfy-Org/MiniMax-H3"
+FILM_REVISION = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
+FILM_MODEL_FILES = [{"folder": "diffusion_models", "file": FILM_DIFFUSION_FILE, "for": ("film",)},
+                    {"folder": "loras", "file": FILM_LORA_FILE, "for": ("film",)}]
+FILM_MODEL_SOURCES = {
+    FILM_DIFFUSION_FILE: {"repo_id": FILM_REPO, "path_in_repo": "diffusion_models/" + FILM_DIFFUSION_FILE,
+                          "revision": FILM_REVISION, "size": 20970379616,
+                          "sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"},
+    FILM_LORA_FILE: {"repo_id": FILM_REPO, "path_in_repo": "loras/" + FILM_LORA_FILE,
+                     "revision": FILM_REVISION, "size": 1956193000,
+                     "sha256": "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e"},
+}
+FILM_SHARED_FILES = ("qwen3vl_32b_minimax_h3_int4_convrot.safetensors", "minimax_h3_video_vae_int8_convrot.safetensors",
+                     "minimax_h3_audio_vae_fp32.safetensors")
+FILM_MODEL = "fl2va"                          # what GET /status reports as a film job's model
+FILM_MODEL_LABEL = "MiniMax H3"
+FILM_SECONDS = {"min": 2.5, "max": 15.0, "default": 5.0}
+FILM_PROMPT = {"min": 3, "max": 2000}
+FILM_STEPS = 8
+FILM_MAX_LONG_EDGE = 2048
+FILM_MAX_ASPECT = 4.0
+FILM_MAX_PIXELS = 50_000_000
+# Node ids in workflows/film/film.api.json.
+FILM_NODES = {"start": "1", "end": "2", "unet": "3", "lora": "4", "clip": "5", "videoVae": "6", "audioVae": "7",
+              "video": "8", "noise": "9", "scheduler": "11", "createVideo": "16", "save": "17"}
+FILM_CAP_MINUTES = 60                         # h3_app.FILM_MINUTES default: the hard cap on the paid run
+FILM_STUCK_MESSAGE = ("The film clip stopped without finishing (Modal's time limit, a restart, or no credit left). Press "
+                      "again to make a new one.")
+
+
+def film_downloads():
+    """[(file entry, source)] for the two film files. A source without a pinned revision, size and sha256 is refused."""
+    out = []
+    for m in FILM_MODEL_FILES:
+        s = FILM_MODEL_SOURCES.get(m["file"]) or {}
+        if not (s.get("revision") and s.get("size") and s.get("sha256") and s.get("repo_id")):
+            raise ValueError(f"{m['file']}: a film source needs a pinned revision, size and sha256.")
+        out.append((m, s))
+    return out
+
+
+def film_fetch_list():
+    """[(file entry, source)] of everything a film run needs: the shared files (MODEL_SOURCES) and the two film files."""
+    shared = [(m, MODEL_SOURCES[m["file"]]) for m in MODEL_FILES if m["file"] in FILM_SHARED_FILES]
+    return shared + film_downloads()
+
+
+def film_missing(models_dir):
+    """Files a film run needs (shared text encoder and VAEs + the two film files) that are not on the Volume."""
+    need = [m for m in MODEL_FILES if m["file"] in FILM_SHARED_FILES] + FILM_MODEL_FILES
+    return [f"{m['folder']}/{m['file']}" for m in need if not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
+
+
+def film_weights_state(models_dir, now=None, stale=None):
+    """"ready" | "downloading" | "missing". downloading = the film fetch holds its own start flag, or only shared files are
+    missing while the swap's fetch (which brings them) is running."""
+    missing = film_missing(models_dir)
+    if not missing:
+        return "ready"
+    stale = FETCH_STALE_SECONDS if stale is None else stale
+    if fetch_running(models_dir, now, stale, FILM_FETCH_FLAG):
+        return "downloading"
+    if not any(f"{m['folder']}/{m['file']}" in missing for m in FILM_MODEL_FILES) and fetch_running(models_dir, now, stale):
+        return "downloading"
+    return "missing"
+
+
+def film_frames(seconds):
+    """Frames at 24 fps on the model's 17k+5 grid, rounded up (the official template's formula), so the clip can run a
+    little longer than asked; never trimmed, because the end picture sits on the last frame."""
+    n = max(5, round_half_up(float(seconds) * FPS))
+    while n % 17 != 5:
+        n += 1
+    return n
+
+
+def film_size(width, height, resolution):
+    """[width, height] of the clip: the preset is the short edge, the shape is the START picture's (the node stretches the
+    first frame to the canvas, so the shape must match), both on a 32 px grid, the long edge at most 2048."""
+    if not width or not height or max(width, height) / min(width, height) > FILM_MAX_ASPECT:
+        raise JobError("That start picture is too wide or too tall (at most 4 to 1).")
+    w, h = canvas_size(width, height, resolution)
+    if max(w, h) > FILM_MAX_LONG_EDGE:
+        scale = FILM_MAX_LONG_EDGE / max(w, h)
+        w, h = (max(32, round_half_up(v * scale / 32) * 32) for v in (w, h))
+    return [w, h]
+
+
+def normalize_film(prompt, resolution=None, length=None, seed=None):
+    """Check the text fields of POST /film. No seed = a random one, so pressing again gives a new take."""
+    prompt = (prompt or "").strip()
+    if not FILM_PROMPT["min"] <= len(prompt) <= FILM_PROMPT["max"]:
+        raise JobError(f"Describe the clip in {FILM_PROMPT['min']} to {FILM_PROMPT['max']} characters.")
+    resolution = resolution or DEFAULT_RESOLUTION
+    if resolution not in PRESETS:
+        raise JobError("Resolution must be one of " + ", ".join(PRESETS) + ".")
+    if length is None or length == "":
+        length = FILM_SECONDS["default"]
+    length = _number(length, "Length", FILM_SECONDS["min"], FILM_SECONDS["max"])
+    if seed is None or str(seed).strip() == "":
+        seed = uuid.uuid4().int & MAX_SEED
+    else:
+        text = str(seed).strip()
+        if not re.fullmatch(r"\d{1,10}", text) or int(text) > MAX_SEED:
+            raise JobError(f"Seed must be a whole number from 0 to {MAX_SEED}.")
+        seed = int(text)
+    return {"prompt": prompt, "resolution": resolution, "length": length, "seed": seed}
+
+
+def read_picture(data, name):
+    """(png bytes, width, height) of an uploaded jpg / png / webp. Re-saved as PNG with the camera's rotation applied, so
+    the size measured here is the size ComfyUI loads."""
+    if not data:
+        raise JobError(f"Add the {name} picture.")
+    if len(data) > tsvc.MAX_PHOTO_BYTES:
+        raise JobError(f"The {name} picture is larger than {tsvc.MAX_PHOTO_BYTES // 2**20} MB.")
+    kind = (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if kind else None
+    if img is None or img.shape[0] * img.shape[1] > FILM_MAX_PIXELS:
+        raise JobError(f"The {name} picture must be a jpg, png or webp image.")
+    ok, out = cv2.imencode(".png", img)
+    if not ok:
+        raise JobError(f"The {name} picture could not be read.")
+    return out.tobytes(), int(img.shape[1]), int(img.shape[0])
+
+
+def load_film_workflow():
+    return json.loads(FILM_WORKFLOW.read_text())
+
+
+def film_graph(s, start_name, end_name=None, source=None):
+    """The graph a film run submits: pictures, sentence, size, frames and seed filled in. Without an end picture its loader
+    and the node's optional last_frame input are removed. The source graph is not modified."""
+    g = copy.deepcopy(source or load_film_workflow())
+    video = g[FILM_NODES["video"]]["inputs"]
+    video.update(prompt=s["prompt"], width=s["width"], height=s["height"], length=s["frames"])
+    g[FILM_NODES["start"]]["inputs"]["image"] = start_name
+    if end_name:
+        g[FILM_NODES["end"]]["inputs"]["image"] = end_name
+    else:
+        del g[FILM_NODES["end"]]
+        del video["last_frame"]
+    g[FILM_NODES["noise"]]["inputs"]["noise_seed"] = s["seed"]
+    check_links(g)
+    return g
+
+
 # ---------------------------------------------------------------- job folder (meta.json, texture_service helpers)
 
 KIND = "h3"
@@ -633,9 +800,71 @@ def _h3_meta(root, job):
     return d, meta
 
 
+def is_film(meta):
+    return meta.get("task") == "film"
+
+
+def refuse_film(meta):
+    """The swap's steps never run on a film job."""
+    if is_film(meta):
+        raise JobError("This is a film clip job: it has no mask check, swap or Fix faces.", 409)
+
+
+def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=None):
+    """Store the picture(s) and freeze the settings; returns the job id. Nothing runs yet. `start` / `end` are the uploaded
+    bytes (end may be None). Everything is checked before anything is stored. The paid run uses the "swap" stage, so status,
+    result and delete work as for a swap."""
+    s = normalize_film(prompt, resolution, length, seed)
+    start_png, w, h = read_picture(start, "start")
+    end_png = read_picture(end, "end")[0] if end is not None else None
+    s["width"], s["height"] = film_size(w, h, s["resolution"])
+    s["frames"] = film_frames(s["length"])
+    s["end_picture"] = end_png is not None
+    job = uuid.uuid4().hex[:16]
+    d = Path(root) / job
+    d.mkdir(parents=True)
+    try:
+        (d / "start.png").write_bytes(start_png)
+        if end_png is not None:
+            (d / "end.png").write_bytes(end_png)
+        tsvc.write_meta(d, {"job": job, "created": time.time(), "kind": KIND, "engine": "minimax-h3", "task": "film",
+                            "request": s, "clips": 1, "check": {"state": "idle"},
+                            "swap": {"state": "idle", "attempts": 0}, "faces": dict(IDLE_FACES)})
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return job
+
+
+def start_film(root, job):
+    """Queue the paid film run. One press = one run: only a fresh job can be queued."""
+    d, meta = _h3_meta(root, job)
+    if not is_film(meta):
+        raise JobError("This is not a film clip job.", 409)
+    if meta["swap"].get("state", "idle") != "idle":
+        raise JobError("This film clip was already started.", 409)
+    tsvc.set_stage(d, "swap", state="queued", message=None, attempts=1, resume=False, started=time.time())
+
+
+def film_graph_for(root, job):
+    """The exact graph the film run submits (also saved as graph_swap.json), with the pictures copied to comfy_in/."""
+    d, meta = _h3_meta(root, job)
+    if not is_film(meta):
+        raise JobError("This is not a film clip job.", 409)
+    inp = d / IN_DIR
+    inp.mkdir(exist_ok=True)
+    names = ["start.png"] + (["end.png"] if meta["request"]["end_picture"] else [])
+    for name in names:
+        shutil.copyfile(d / name, inp / name)
+    g = film_graph(meta["request"], "start.png", "end.png" if meta["request"]["end_picture"] else None)
+    (d / "graph_swap.json").write_text(json.dumps(g, indent=1))
+    return g
+
+
 def start_check(root, job):
     """Queue the mask check (cheap, SAM only). May run again any time the swap is not running."""
     d, meta = _h3_meta(root, job)
+    refuse_film(meta)
     if meta["check"].get("state") in ACTIVE["check"]:
         raise JobError("The mask check is already running.", 409)
     if meta["swap"].get("state") in ACTIVE["swap"]:
@@ -648,6 +877,7 @@ def start_swap(root, job, require_check=True):
     so the Context Loop continues from the last finished clip). Refused while running or once done (no double billing).
     Returns True when this is a resume."""
     d, meta = _h3_meta(root, job)
+    refuse_film(meta)
     state = meta["swap"].get("state", "idle")
     if state in ACTIVE["swap"]:
         raise JobError("The swap is already running for this clip.", 409)
@@ -669,6 +899,7 @@ def check_faces_start(root, job, mode=DEFAULT_FACE_STYLE):
     if not isinstance(mode, str) or mode not in FACE_STYLES:
         raise JobError("Mode must be photo (Match the photo) or mouth (Follow the mouth).")
     d, meta = _h3_meta(root, job)
+    refuse_film(meta)
     if meta["swap"].get("state") != "done":
         raise JobError("Fix faces works on the finished swap. Wait for the swap to finish.", 409)
     faces = meta.get("faces") or dict(IDLE_FACES)
@@ -741,15 +972,21 @@ def fail(root, job, stage, message):
 def _expire_stuck(d, meta, now):
     for stage, active in ACTIVE.items():
         st = meta.get(stage) or {}
-        if st.get("state") in active and now - (st.get("at") or meta["created"]) > STUCK_AFTER_SECONDS[stage]:
-            meta = tsvc.set_stage(d, stage, state="error", message=STUCK_MESSAGE[stage])
+        limit, message = STUCK_AFTER_SECONDS[stage], STUCK_MESSAGE[stage]
+        if is_film(meta) and stage == "swap":
+            limit, message = FILM_CAP_MINUTES * 60 + 300, FILM_STUCK_MESSAGE
+        if st.get("state") in active and now - (st.get("at") or meta["created"]) > limit:
+            meta = tsvc.set_stage(d, stage, state="error", message=message)
     return meta
 
 
 def status(root, job, now=None):
     d, _ = _h3_meta(root, job)
     m = _expire_stuck(d, tsvc.read_meta(d), time.time() if now is None else now)
-    return {"job": job, "engine": m.get("engine"), "model": job_model(m), "model_label": model_label(job_model(m)), "check": m["check"], "swap": m["swap"],
+    film = is_film(m)
+    return {"job": job, "kind": "film" if film else "swap", "engine": m.get("engine"),
+            "model": FILM_MODEL if film else job_model(m),
+            "model_label": FILM_MODEL_LABEL if film else model_label(job_model(m)), "check": m["check"], "swap": m["swap"],
             "faces": m.get("faces") or dict(IDLE_FACES), "request": m["request"],
             "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS}
 
@@ -924,13 +1161,17 @@ def weights_state(models_dir, now=None, stale=FETCH_STALE_SECONDS, stages=("swap
     file counts (the original by default, so a missing hybrid never holds up an original-model swap)."""
     if not any(models_missing(models_dir, st, model) for st in stages):
         return "ready"
-    flag = Path(models_dir) / FETCH_FLAG
+    return "downloading" if fetch_running(models_dir, now, stale) else "missing"
+
+
+def fetch_running(models_dir, now=None, stale=FETCH_STALE_SECONDS, name=FETCH_FLAG):
+    """True while a fetch holds a start flag younger than `stale` seconds."""
+    flag = Path(models_dir) / name
     if flag.is_file():
         now = time.time() if now is None else now
         try:
             started = float(flag.read_text())
         except (OSError, ValueError):
             started = flag.stat().st_mtime
-        if 0 <= now - started < stale:
-            return "downloading"
-    return "missing"
+        return 0 <= now - started < stale
+    return False

@@ -32,6 +32,15 @@ Routes:
     GET    /faces/{job}     -> faces.mp4 (video/mp4), 409 until done; header X-Syok-H3-Model = the model Fix faces used
     DELETE /job/{job}       -> {"deleted": true} (the swap and the Fix faces result go with the job)
 
+Film clip (start picture, optional end picture, one sentence -> a clip; MiniMax H3 first-and-last-frame model):
+    POST   /film            multipart: start (jpg/png/webp), end (optional), prompt (3 to 2000 characters), territory=yes,
+                            resolution (a preset, default 480p), length (2.5 to 15 s, default 5), seed (optional)
+                            -> {"job", "state": "queued", "estimate"}; the PAID run starts at once. Territory header as on
+                            /swap (451). No tick, or a bad field: 400 {"error", "message"}. Model files not there yet:
+                            409 {"weights": "downloading", ...} and their download (CPU only) starts once. No consent box.
+    The job is read with GET /status (the same shape, "kind": "film"; the paid run is the "swap" stage), GET /result and
+    DELETE /job. /generate and /fixfaces refuse it (409). /health gains "film".
+
 Fix faces licence note (shown to the user by the web card too): it uses the InsightFace buffalo_l face model, licensed for
 non-commercial research only, and Ultralytics YOLO weights (AGPL-3.0). That is why it is opt-in and never automatic.
 """
@@ -55,6 +64,26 @@ FACES_DOWNLOADING = ("The Fix faces model files (about 0.5 GB) are downloading t
                      "minutes.")
 FACES_UNAVAILABLE = "Fix faces is not set up on this engine."
 MODEL_HEADER = "X-Syok-H3-Model"
+
+
+FILM_UNAVAILABLE = "Film clips are not set up on this engine."
+FILM_DOWNLOADING = ("The film clip model files (about 23 GB, more on a new setup) are not on your Modal account yet. They "
+                    "are downloading, or waiting for another download to finish (CPU only, no GPU). Try again in about half "
+                    "an hour.")
+FILM_ESTIMATE_BASIS = ("Not measured yet: no film clip run has been timed, so there is no time or cost figure. Modal bills "
+                       "the exact amount to your own account.")
+
+
+def film_estimate(request):
+    """The swap estimate's shape, with no number that was not measured."""
+    return {"approx": True, "clips": 1, "seconds": float(request["length"]), "resolution": request["resolution"],
+            "width": request["width"], "height": request["height"], "frames": request["frames"],
+            "clip_seconds": round(request["frames"] / h3.FPS, 2), "steps": h3.FILM_STEPS, "check_minutes": None,
+            "swap_minutes": None, "basis": FILM_ESTIMATE_BASIS}
+
+
+def job_estimate(st):
+    return film_estimate(st["request"]) if st["kind"] == "film" else estimate(st["request"], st["clips"])
 
 
 def model_downloading(model):
@@ -98,13 +127,15 @@ def estimate(request, clips):
 
 def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, before_read=lambda: None,
                  after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None,
-                 model_weights_state=None, spawn_model_weights=None):
+                 model_weights_state=None, spawn_model_weights=None, spawn_film=None, film_weights_state=None,
+                 spawn_film_weights=None):
     """`spawn_check(job)` / `spawn_swap(job)` / `spawn_faces(job)` start the GPU steps, `spawn_weights()` starts the model
     download (it fetches every missing file, the Fix faces ones included, never the hybrids), `weights_state()` and
     `faces_weights_state()` -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files).
     `model_weights_state(model)` / `spawn_model_weights(model)`: the same for one hybrid H3 model file; without them only
     the original model (ref2va) is offered. `probe(path)` reads the video (swapkit.probe by default). Without `spawn_faces`
-    the Fix faces routes answer 501."""
+    the Fix faces routes answer 501. `spawn_film(job)`, `film_weights_state()` and `spawn_film_weights()` do the same for
+    film clips; without them POST /film answers 501 and /health has no "film"."""
     from fastapi import FastAPI, File, Form, Header, Request, UploadFile
     from fastapi.responses import FileResponse, JSONResponse
 
@@ -128,6 +159,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
             spawn_model_weights(model)
         raise tsvc.JobError(model_downloading(model), 409)
 
+    film_on = None not in (spawn_film, film_weights_state, spawn_film_weights)
+
     def model_query(request):
         values = request.query_params.getlist("model")
         if len(values) > 1:
@@ -145,7 +178,9 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     @app.get("/health")
     def health():
         before_read()
-        return {"ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
+        film = {"film": {"ready": film_weights_state() == "ready", "resolutions": list(h3.PRESETS),
+                         "seconds": {k: (int(v) if v == int(v) else v) for k, v in h3.FILM_SECONDS.items()}}} if film_on else {}
+        return {**film, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
                 "label": terr.ENGINE_LABEL, "territory": TERRITORY_SUMMARY,
                 "limits": {"video_mb": tsvc.MAX_VIDEO_BYTES // 2**20, "photo_mb": tsvc.MAX_PHOTO_BYTES // 2**20,
                            "seconds": int(h3.MAX_SECTION_SECONDS), "keep_days": tsvc.JOB_TTL_SECONDS // 86400},
@@ -194,11 +229,61 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         st = h3.status(root, job)
         return {"job": job, "estimate": estimate(st["request"], st["clips"])}
 
+    def film_error(message, status, **extra):
+        return JSONResponse({"error": message, "message": message, **extra}, status_code=status)
+
+    @app.post("/film")
+    async def film(start: UploadFile = File(None), end: UploadFile = File(None), prompt: str = Form(""),
+                   territory: str = Form(""), resolution: str = Form(h3.DEFAULT_RESOLUTION), length: str = Form(""),
+                   seed: str = Form(""), x_syok_country: str = Header(None)):
+        # The licence gate comes first: nothing is read, stored or started for a refused country.
+        country = territory_gate(x_syok_country)
+        if not terr.territory_consent_given(territory):
+            return film_error(TICK_ERROR, 400)
+        if not film_on:
+            return film_error(FILM_UNAVAILABLE, 501)
+        try:
+            # every field is checked before anything is downloaded, stored or started
+            h3.normalize_film(prompt, resolution, length, seed)
+            pictures = []
+            for upload, name in ((start, "start"), (end, "end")):
+                data = None if upload is None else await upload.read(tsvc.MAX_PHOTO_BYTES + 1)
+                if name == "end" and not data and not (upload and upload.filename):
+                    data = None                                    # a form's untouched file box: no end picture
+                if data is not None or name == "start":
+                    _, w, h = h3.read_picture(data, name)
+                    if name == "start":
+                        h3.film_size(w, h, resolution or h3.DEFAULT_RESOLUTION)
+                pictures.append(data)
+            before_read()
+            state = film_weights_state()
+            if state != "ready":
+                if state == "missing":
+                    spawn_film_weights()
+                return film_error(FILM_DOWNLOADING, 409, weights="downloading")
+            record = terr.make_territory_record(country, territory)
+            job = h3.new_film_job(root, pictures[0], pictures[1], prompt, resolution, length, seed)
+        except tsvc.JobError as e:
+            return film_error(str(e), e.status)
+        d = tsvc.job_dir(root, job)
+        meta = tsvc.read_meta(d)
+        meta.update(h3_territory="yes", country=country, territory_record=record)
+        tsvc.write_meta(d, meta)
+        h3.start_film(root, job)
+        after_write()
+        try:
+            spawn_film(job)
+        except Exception:
+            h3.fail(root, job, "swap", "The film clip could not start: nothing was generated. Press again.")
+            after_write()
+            return film_error("The film clip could not start on your Modal account. Try again.", 500)
+        return {"job": job, "state": "queued", "estimate": film_estimate(meta["request"])}
+
     @app.get("/status/{job}")
     def status(job: str):
         before_read()
         st = h3.status(root, job)
-        return {**st, "estimate": estimate(st["request"], st["clips"])}
+        return {**st, "estimate": job_estimate(st)}
 
     @app.get("/mask/{job}")
     def mask(job: str):
@@ -223,6 +308,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     def result(job: str):
         before_read()
         path = h3.result_path(root, job, "swap")
+        if h3.status(root, job)["kind"] == "film":         # no model header: the router names files after swap models only
+            return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-film-{job}.mp4")
         return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-{job}.mp4",
                             headers={MODEL_HEADER: h3.stage_model(root, job, "swap")})
 
