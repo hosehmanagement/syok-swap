@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       paid_test:
-        description: "Make one test model at the end (PAID by your Modal account, at most about US$0.71; expected US$0.05 to 0.15)"
+        description: "Make one test model at the end (PAID by your Modal account, at most about US$0.71; expected US$0.15 to 0.45)"
         type: boolean
         default: true
 permissions:
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: syok-labs/syok-3d-studio
-          ref: 7bc14fdd4a7d1db4eefe9960738440e1b552bf95
+          ref: f83a4f8edf32e1098d09a184d704dc946cc7acd5
           persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
@@ -44,10 +44,13 @@ jobs:
         run: modal deploy app.py 2>&1 | tee out/deploy.log
       - name: Free of GPU - copy the model files (about 14 GB, size and sha256 checked; files already there are kept)
         run: modal run app.py::fetch --sets photo 2>&1 | tee out/fetch.log
+      - name: Free of GPU - copy the files of the parts check (about 41 GB, size and sha256 checked; files already there are kept)
+        run: modal run app.py::fetch --sets understand 2>&1 | tee out/fetch-understand.log
       - name: Free - the engine answers, and its web address refuses a call without the proxy token
         run: |
           modal run app.py::health 2>&1 | tee out/health.log
           grep -q '"photo": "ready"' out/health.log
+          grep -q '"understand": "ready"' out/health.log
           URL=$(grep -o 'https://[A-Za-z0-9.-]*syok-3d-engine-web[A-Za-z0-9.-]*\.modal\.run' out/deploy.log | head -1)
           test -n "$URL"
           CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/health")
