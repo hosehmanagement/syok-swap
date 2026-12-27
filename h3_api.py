@@ -48,10 +48,23 @@ Film clip (start picture, optional end picture, one sentence -> a clip; MiniMax 
     The job is read with GET /status ("kind": "mesh"; the paid run is the "swap" stage), GET /result (model/gltf-binary,
     syok-mesh-{job}.glb) and DELETE /job. /health gains "mesh".
 
-SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh job is served
-without the country header. A MiniMax H3 swap or film job is NOT: without the header it is 404 "Unknown job." (the Syok
-router's mesh routes send no header, and they must find no H3 job), and with a blocked or malformed one it is 451. POST /swap,
-/film, /generate, /fixfaces and /setup keep their territory gate, and /mesh can only ever make a mesh job.
+3D scan (a zip of photos, or one picture -> a Gaussian splat; MapAnything + gsplat, both Apache-2.0: NO country check and NO
+territory tick on this route):
+    POST   /scan            multipart: mode ("photos" | "picture"), quality ("quick", the default, or "full"), and either
+                            photos (one zip of 2 to 120 .jpg/.png, flat names, at most 94 MB) or picture (one .jpg/.png, at
+                            most 20 MB) -> {"job", "state": "queued", "estimate"}; the PAID run starts at once. A bad or
+                            missing field, or an unsafe zip: 400 {"error", "message"}; a request over 96 MB: 413. Model files
+                            not there yet: 409 {"weights": "downloading", ...} and their download (CPU only) starts once.
+    The job is read with GET /status ("kind": "scan"; the paid run is the "swap" stage, its "step" a plain line while it
+    runs; "scan": {mode, quality, photos_used, photos_placed, splats, steps, up, format, seconds} once done), GET /result
+    (application/octet-stream, syok-scan-{job}.spz, header X-Scan-Format: spz; ?format=ply gives the .ply) and DELETE /job.
+    /health gains "scan".
+
+SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh or scan job is
+served without the country header. A MiniMax H3 swap or film job is NOT: without the header it is 404 "Unknown job." (the
+Syok router's mesh and scan routes send no header, and they must find no H3 job), and with a blocked or malformed one it is
+451. POST /swap, /film, /generate, /fixfaces and /setup keep their territory gate, /mesh can only ever make a mesh job and
+/scan only a scan job.
 
 Fix faces licence note (shown to the user by the web card too): it uses the InsightFace buffalo_l face model, licensed for
 non-commercial research only, and Ultralytics YOLO weights (AGPL-3.0). That is why it is opt-in and never automatic.
@@ -61,6 +74,7 @@ from pathlib import Path
 
 import h3_engine as h3
 import h3_territory as terr
+import scan_core
 import texture_service as tsvc
 
 APP_NAME = "syok-swap-h3"
@@ -109,7 +123,28 @@ def mesh_estimate(request):
             "basis": MESH_ESTIMATE_BASIS}
 
 
+SCAN_UNAVAILABLE = "3D scans are not set up on this engine."
+SCAN_DOWNLOADING = ("The 3D scan model files (about 5 GB) are not on your Modal account yet. They are downloading (CPU only, "
+                    "no GPU). Try again in about half an hour.")
+SCAN_TOO_BIG = "That upload is over 96 MB. Use fewer or smaller photos."
+SCAN_ESTIMATE_BASIS = ("Not measured yet: no 3D scan run has been timed, so there is no time or cost figure. A run is stopped "
+                       "after 45 minutes. Modal bills the exact amount to your own account.")
+SCAN_FORMAT_HEADER = "X-Scan-Format"
+
+
+def scan_estimate(request):
+    """The swap estimate's shape where it fits, with no number that was not measured."""
+    q = scan_core.QUALITY[request["quality"]]
+    training = request["mode"] == "photos"
+    return {"approx": True, "clips": 1, "mode": request["mode"], "quality": request["quality"], "photos": request["photos"],
+            "steps": q["steps"] if training else 0, "splat_limit": q["cap"] if training else None,
+            "limit_minutes": h3.SCAN_CAP_MINUTES, "check_minutes": None, "swap_minutes": None,
+            "basis": SCAN_ESTIMATE_BASIS}
+
+
 def job_estimate(st):
+    if st["kind"] == "scan":
+        return scan_estimate(st["request"])
     if st["kind"] == "mesh":
         return mesh_estimate(st["request"])
     return film_estimate(st["request"]) if st["kind"] == "film" else estimate(st["request"], st["clips"])
@@ -157,7 +192,8 @@ def estimate(request, clips):
 def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, before_read=lambda: None,
                  after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None,
                  model_weights_state=None, spawn_model_weights=None, spawn_film=None, film_weights_state=None,
-                 spawn_film_weights=None, spawn_mesh=None, mesh_weights_state=None, spawn_mesh_weights=None):
+                 spawn_film_weights=None, spawn_mesh=None, mesh_weights_state=None, spawn_mesh_weights=None, spawn_scan=None,
+                 scan_weights_state=None, spawn_scan_weights=None):
     """`spawn_check(job)` / `spawn_swap(job)` / `spawn_faces(job)` start the GPU steps, `spawn_weights()` starts the model
     download (it fetches every missing file, the Fix faces ones included, never the hybrids), `weights_state()` and
     `faces_weights_state()` -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files).
@@ -165,8 +201,10 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     the original model (ref2va) is offered. `probe(path)` reads the video (swapkit.probe by default). Without `spawn_faces`
     the Fix faces routes answer 501. `spawn_film(job)`, `film_weights_state()` and `spawn_film_weights()` do the same for
     film clips; without them POST /film answers 501 and /health has no "film". `spawn_mesh(job)`, `mesh_weights_state()` and
-    `spawn_mesh_weights()` are the same for 3D models (POST /mesh, /health "mesh")."""
+    `spawn_mesh_weights()` are the same for 3D models (POST /mesh, /health "mesh"), and `spawn_scan(job)`,
+    `scan_weights_state()`, `spawn_scan_weights()` for 3D scans (POST /scan, /health "scan")."""
     from fastapi import FastAPI, File, Form, Header, Request, UploadFile
+    from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import FileResponse, JSONResponse
 
     if probe is None:
@@ -193,10 +231,12 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
 
     mesh_on = None not in (spawn_mesh, mesh_weights_state, spawn_mesh_weights)
 
+    scan_on = None not in (spawn_scan, scan_weights_state, spawn_scan_weights)
+
     def open_job(job, country_header):
         """The SAFETY RULE for the routes that read or delete a job, decided by the job's own recorded kind (see the module
         text). Call it after before_read(). An unknown id raises 404 here."""
-        if h3.is_mesh_job(root, job) or h3.is_other_engine_job(root, job):
+        if h3.is_mesh_job(root, job) or h3.is_scan_job(root, job) or h3.is_other_engine_job(root, job):
             return
         if country_header is None:
             raise tsvc.JobError("Unknown job.", 404)
@@ -222,7 +262,9 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         film = {"film": {"ready": film_weights_state() == "ready", "resolutions": list(h3.PRESETS),
                          "seconds": {k: (int(v) if v == int(v) else v) for k, v in h3.FILM_SECONDS.items()}}} if film_on else {}
         mesh = {"mesh": {"ready": mesh_weights_state() == "ready", "details": list(h3.MESH_DETAILS)}} if mesh_on else {}
-        return {**film, **mesh, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
+        scan = {"scan": {"ready": scan_weights_state() == "ready", "modes": list(scan_core.MODES),
+                         "qualities": list(scan_core.QUALITIES)}} if scan_on else {}
+        return {**film, **mesh, **scan, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
                 "label": terr.ENGINE_LABEL, "territory": TERRITORY_SUMMARY,
                 "limits": {"video_mb": tsvc.MAX_VIDEO_BYTES // 2**20, "photo_mb": tsvc.MAX_PHOTO_BYTES // 2**20,
                            "seconds": int(h3.MAX_SECTION_SECONDS), "keep_days": tsvc.JOB_TTL_SECONDS // 86400},
@@ -351,6 +393,59 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"job": job, "state": "queued",
                 "estimate": mesh_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
 
+    async def scan_upload(form, mode):
+        """[JPEG bytes] of what was uploaded, checked. Exactly the field the mode names, exactly once."""
+        name, other = ("photos", "picture") if mode == "photos" else ("picture", "photos")
+        files = [v for v in form.getlist(name) if hasattr(v, "read")]
+        if len(files) != 1 or len(form.getlist(name)) != 1 or form.getlist(other):
+            raise tsvc.JobError("Send one zip of photos in the field photos." if mode == "photos"
+                                else "Send exactly one picture in the field picture.")
+        limit = scan_core.MAX_ZIP_BYTES if mode == "photos" else scan_core.MAX_FILE_BYTES
+        data = await files[0].read(limit + 1)
+        if mode == "photos":
+            return await run_in_threadpool(scan_core.read_photo_zip, data)
+        if not data:
+            raise tsvc.JobError("Add the picture.")
+        return [await run_in_threadpool(scan_core.read_image, data)]
+
+    @app.post("/scan")
+    async def scan(request: Request):
+        # No country header and no tick: neither model has a country limit. Only a scan job can come out of this route.
+        if not scan_on:
+            return film_error(SCAN_UNAVAILABLE, 501)
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > scan_core.MAX_REQUEST_BYTES:     # without one, each file is still capped
+            return film_error(SCAN_TOO_BIG, 413)
+        try:
+            form = await request.form(max_files=2, max_fields=8)
+        except Exception:
+            return film_error("Send the photos as a form upload.", 400)
+        try:
+            # every field is checked before anything is downloaded, stored or started
+            settings = scan_core.normalize_settings(form.get("mode"), form.get("quality"))
+            pictures = await scan_upload(form, settings["mode"])
+            before_read()
+            state = scan_weights_state()
+            if state != "ready":
+                if state == "missing":
+                    spawn_scan_weights()
+                return film_error(SCAN_DOWNLOADING, 409, weights="downloading")
+            job = h3.new_scan_job(root, settings["mode"], settings["quality"], pictures)
+        except tsvc.JobError as e:
+            return film_error(str(e), e.status)
+        finally:
+            await form.close()
+        h3.start_scan(root, job)
+        after_write()
+        try:
+            spawn_scan(job)
+        except Exception:
+            h3.fail(root, job, "swap", "The 3D scan could not start: nothing was generated. Send it again.")
+            after_write()
+            return film_error("The 3D scan could not start on your Modal account. Try again.", 500)
+        return {"job": job, "state": "queued",
+                "estimate": scan_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
+
     @app.get("/status/{job}")
     def status(job: str, x_syok_country: str = Header(None)):
         before_read()
@@ -379,9 +474,16 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"state": "queued", "resume": resume}
 
     @app.get("/result/{job}")
-    def result(job: str, x_syok_country: str = Header(None)):
+    def result(job: str, request: Request, x_syok_country: str = Header(None)):
         before_read()
         open_job(job, x_syok_country)
+        if h3.is_scan_job(root, job):
+            wanted = request.query_params.get("format")
+            if wanted not in (None, "spz", "ply"):
+                raise tsvc.JobError("Format must be spz or ply.")
+            path, fmt = h3.scan_result(root, job, wanted)
+            return FileResponse(path, media_type="application/octet-stream", filename=f"syok-scan-{job}.{fmt}",
+                                headers={SCAN_FORMAT_HEADER: fmt})
         path = h3.result_path(root, job, "swap")
         kind = h3.status(root, job)["kind"]
         if kind == "mesh":

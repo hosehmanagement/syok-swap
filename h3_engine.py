@@ -30,6 +30,9 @@ same inputs again resumes from the last finished clip"). The settings are frozen
 A mesh job (meta["task"] == "mesh": one picture -> a textured .glb with TRELLIS.2) also uses the "swap" stage for its one
 paid run and writes mesh.glb. Its files: picture.png, mesh.glb, graph_swap.json.
 
+A scan job (meta["task"] == "scan": a zip of photos, or one picture -> a Gaussian splat) uses the "swap" stage for its one
+paid run. Its files: photos/0000.jpg... (deleted when the run succeeds), splat.spz, splat.ply, scan.json.
+
 A film job (meta["task"] == "film": start picture, optional end picture, one sentence -> a clip) uses the "swap" stage for its
 one paid run and writes h3.mp4; it has no mask check or Fix faces. Its files: start.png, end.png, h3.mp4, graph_swap.json.
 
@@ -849,6 +852,65 @@ def mesh_graph(s, picture_name, source=None):
     return g
 
 
+# ---------------------------------------------------------------- 3D scan job (photos or one picture -> a Gaussian splat)
+#
+# MapAnything (Apache-2.0 code AND the facebook/map-anything-apache weights: the other weights repo, facebook/map-anything,
+# is non-commercial and is refused) plus gsplat (Apache-2.0). No country limit. The pure maths, the upload rules and the
+# file formats are in scan_core.py, the graphics-card steps in scan_gpu.py. Size and sha256 below are the Hugging Face API's
+# values for the pinned revision, read on 27 Dec 2026 (config.json is small: its sha256 was computed from the file itself);
+# no weights were downloaded.
+
+SCAN_TASK = "scan"                              # meta["task"]; GET /status says "kind": "scan"
+SCAN_FETCH_FLAG = ".h3-scan-fetch-started"      # in the models Volume root while h3_app.fetch_scan_models runs
+SCAN_REPO, SCAN_REVISION = "facebook/map-anything-apache", "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a"
+SCAN_FOLDER = "map-anything-apache"             # on the models Volume
+SCAN_MODEL = "map-anything-apache"              # what GET /status reports as a scan job's model
+SCAN_MODEL_LABEL = "MapAnything"
+_SCAN = [("config.json", 5776, "65701d09d99ed37a21d295f0d138978b3d584ab3bccdbcb4a2853da212b676c5"),
+         ("model.safetensors", 4914062480, "fa06c0fdccefc5048e072c85935d5789b1e36b307f3859033c17f9dcb9fd5201")]
+SCAN_MODEL_FILES = [{"folder": SCAN_FOLDER, "file": f, "for": ("scan",)} for f, _, _ in _SCAN]
+SCAN_MODEL_SOURCES = {f: {"repo_id": SCAN_REPO, "path_in_repo": f, "revision": SCAN_REVISION, "size": n, "sha256": h}
+                      for f, n, h in _SCAN}
+SCAN_TOTAL_BYTES = sum(s["size"] for s in SCAN_MODEL_SOURCES.values())
+SCAN_CAP_MINUTES = 45                           # h3_app.SCAN_MINUTES: the hard cap on the paid run
+SCAN_TRAIN_STOP_MINUTES = 36                    # training stops here (from the run's start) and keeps what it has
+SCAN_STUCK_MESSAGE = ("The 3D scan stopped without finishing (Modal's time limit, a restart, or no credit left). Send it "
+                      "again to make a new one.")
+SCAN_DIR, SCAN_SPZ, SCAN_PLY, SCAN_SUMMARY = "photos", "splat.spz", "splat.ply", "scan.json"
+
+
+def check_scan_repo(repo_id):
+    """The one weights repository a scan may use."""
+    if repo_id != SCAN_REPO:
+        raise ValueError(f"{repo_id!r} is not allowed for 3D scans: only {SCAN_REPO} (Apache-2.0).")
+    return repo_id
+
+
+def scan_downloads():
+    """[(file entry, source)] of the scan job's weights, from the allowed repository at a pinned revision."""
+    out = []
+    for m in SCAN_MODEL_FILES:
+        s = SCAN_MODEL_SOURCES.get(m["file"]) or {}
+        check_scan_repo(s.get("repo_id"))
+        if not (s.get("revision") and s.get("size") and s.get("sha256")):
+            raise ValueError(f"{m['file']}: a scan source needs a pinned revision, size and sha256.")
+        out.append((m, s))
+    return out
+
+
+def scan_missing(models_dir):
+    return [f"{m['folder']}/{m['file']}" for m in SCAN_MODEL_FILES
+            if not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
+
+
+def scan_weights_state(models_dir, now=None, stale=None):
+    """"ready" | "downloading" (the scan fetch holds its start flag) | "missing"."""
+    if not scan_missing(models_dir):
+        return "ready"
+    stale = FETCH_STALE_SECONDS if stale is None else stale
+    return "downloading" if fetch_running(models_dir, now, stale, SCAN_FETCH_FLAG) else "missing"
+
+
 # ---------------------------------------------------------------- job folder (meta.json, texture_service helpers)
 
 KIND = "h3"
@@ -932,12 +994,18 @@ def is_mesh(meta):
     return meta.get("task") == MESH_TASK
 
 
+def is_scan(meta):
+    return meta.get("task") == SCAN_TASK
+
+
 def refuse_one_shot(meta):
-    """The swap's steps never run on a film or mesh job."""
+    """The swap's steps never run on a film, mesh or scan job."""
     if is_film(meta):
         raise JobError("This is a film clip job: it has no mask check, swap or Fix faces.", 409)
     if is_mesh(meta):
         raise JobError("This is a 3D model job: it has no mask check, swap or Fix faces.", 409)
+    if is_scan(meta):
+        raise JobError("This is a 3D scan job: it has no mask check, swap or Fix faces.", 409)
 
 
 def is_mesh_job(root, job):
@@ -947,6 +1015,16 @@ def is_mesh_job(root, job):
     try:
         meta = tsvc.read_meta(d)
         return meta.get("kind") == KIND and is_mesh(meta)
+    except Exception:
+        return False
+
+
+def is_scan_job(root, job):
+    """True ONLY for a job whose own meta.json records it as a 3D scan job (like is_mesh_job)."""
+    d = tsvc.job_dir(root, job)
+    try:
+        meta = tsvc.read_meta(d)
+        return meta.get("kind") == KIND and is_scan(meta)
     except Exception:
         return False
 
@@ -1000,6 +1078,75 @@ def mesh_graph_for(root, job):
     g = mesh_graph(meta["request"], "picture.png")
     (d / "graph_swap.json").write_text(json.dumps(g, indent=1))
     return g
+
+
+def new_scan_job(root, mode, quality, pictures):
+    """Store the already checked pictures (scan_core.read_photo_zip / read_image) and freeze the settings; returns the job
+    id. Nothing runs yet. No country is recorded: a scan has no country limit. The paid run uses the "swap" stage."""
+    job = uuid.uuid4().hex[:16]
+    d = Path(root) / job
+    (d / SCAN_DIR).mkdir(parents=True)
+    try:
+        for i, data in enumerate(pictures):
+            (d / SCAN_DIR / f"{i:04d}.jpg").write_bytes(data)
+        tsvc.write_meta(d, {"job": job, "created": time.time(), "kind": KIND, "engine": "mapanything", "task": SCAN_TASK,
+                            "request": {"mode": mode, "quality": quality, "photos": len(pictures)}, "clips": 1,
+                            "check": {"state": "idle"}, "swap": {"state": "idle", "attempts": 0},
+                            "faces": dict(IDLE_FACES)})
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return job
+
+
+def start_scan(root, job):
+    """Queue the paid scan run. One press = one run: only a fresh job can be queued."""
+    d, meta = _h3_meta(root, job)
+    if not is_scan(meta):
+        raise JobError("This is not a 3D scan job.", 409)
+    if meta["swap"].get("state", "idle") != "idle":
+        raise JobError("This 3D scan was already started.", 409)
+    tsvc.set_stage(d, "swap", state="queued", message=None, step="Waiting for a graphics card", attempts=1, resume=False,
+                   started=time.time())
+
+
+def scan_job_inputs(root, job):
+    """(settings, [photo paths]) of a scan job."""
+    d, meta = _h3_meta(root, job)
+    if not is_scan(meta):
+        raise JobError("This is not a 3D scan job.", 409)
+    return dict(meta["request"]), sorted((d / SCAN_DIR).glob("*.jpg"))
+
+
+def scan_step(root, job, text):
+    """The plain line GET /status shows while the run is on."""
+    d, _ = _h3_meta(root, job)
+    tsvc.set_stage(d, "swap", step=text)
+
+
+def finish_scan(root, job, ply, spz, summary):
+    """Store the results (.ply, and .spz unless it could not be written), scan.json, and mark the run finished. The photos
+    are deleted: nothing reads them again."""
+    d, _ = _h3_meta(root, job)
+    (d / SCAN_PLY).write_bytes(ply)
+    if spz is not None:
+        (d / SCAN_SPZ).write_bytes(spz)
+    (d / SCAN_SUMMARY).write_text(json.dumps(summary))
+    shutil.rmtree(d / SCAN_DIR, ignore_errors=True)
+    tsvc.set_stage(d, "swap", state=DONE["swap"], message=None, step=None)
+
+
+def scan_result(root, job, wanted=None):
+    """(path, "spz" | "ply"): the .spz when there is one, else the .ply; `wanted` = "ply" asks for the .ply."""
+    d, meta = _h3_meta(root, job)
+    if not is_scan(meta):
+        raise JobError("This is not a 3D scan job.", 409)
+    if (meta.get("swap") or {}).get("state") != DONE["swap"]:
+        raise JobError("The swap result is not ready yet.", 409)
+    for fmt, name in (("spz", SCAN_SPZ), ("ply", SCAN_PLY)):
+        if (wanted or fmt) == fmt and (d / name).is_file():
+            return d / name, fmt
+    raise JobError("The swap result is not ready yet.", 409)
 
 
 def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=None):
@@ -1174,6 +1321,8 @@ def _expire_stuck(d, meta, now):
             limit, message = FILM_CAP_MINUTES * 60 + 300, FILM_STUCK_MESSAGE
         if is_mesh(meta) and stage == "swap":
             limit, message = MESH_CAP_MINUTES * 60 + 300, MESH_STUCK_MESSAGE
+        if is_scan(meta) and stage == "swap":
+            limit, message = SCAN_CAP_MINUTES * 60 + 300, SCAN_STUCK_MESSAGE
         if st.get("state") in active and now - (st.get("at") or meta["created"]) > limit:
             meta = tsvc.set_stage(d, stage, state="error", message=message)
     return meta
@@ -1182,13 +1331,20 @@ def _expire_stuck(d, meta, now):
 def status(root, job, now=None):
     d, _ = _h3_meta(root, job)
     m = _expire_stuck(d, tsvc.read_meta(d), time.time() if now is None else now)
-    if is_mesh(m):
+    extra = {}
+    if is_scan(m):
+        kind, model, label = "scan", SCAN_MODEL, SCAN_MODEL_LABEL
+        try:
+            extra["scan"] = json.loads((d / SCAN_SUMMARY).read_text())
+        except (OSError, ValueError):
+            extra["scan"] = None
+    elif is_mesh(m):
         kind, model, label = "mesh", MESH_MODEL, MESH_MODEL_LABEL
     elif is_film(m):
         kind, model, label = "film", FILM_MODEL, FILM_MODEL_LABEL
     else:
         kind, model, label = "swap", job_model(m), model_label(job_model(m))
-    return {"job": job, "kind": kind, "engine": m.get("engine"), "model": model, "model_label": label,
+    return {**extra, "job": job, "kind": kind, "engine": m.get("engine"), "model": model, "model_label": label,
             "check": m["check"], "swap": m["swap"],
             "faces": m.get("faces") or dict(IDLE_FACES), "request": m["request"],
             "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS}

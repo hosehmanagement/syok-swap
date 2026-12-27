@@ -8,6 +8,8 @@ Replace the person in a video with a character from **one photo**. Open, self-ho
   face model, which is for non-commercial research use only (and AGPL-3.0 YOLO weights), so it never runs by itself.
 - **3D object from one picture:** TRELLIS.2 through ComfyUI's own nodes (`POST /mesh` -> a textured `.glb`), no country
   limit. Built with DINOv3 ([its licence](licenses/DINOv3-LICENSE.md)). Details: `docs/H3.md`.
+- **3D scan:** a zip of photos of a place (MapAnything, Apache weights, then gsplat training) or one picture -> a Gaussian
+  splat (`POST /scan`), no country limit. Not yet run on a graphics card. Details: `docs/H3.md`.
 - **Licence territory:** MiniMax H3's licence excludes the US, the EU, the UK and South Korea. The web API refuses those
   countries (fail closed) on the router's `X-Syok-Country` header plus a tick box; this is a safeguard, not legal
   compliance. See `docs/H3_TERRITORY.md`.
@@ -16,7 +18,7 @@ Replace the person in a video with a character from **one photo**. Open, self-ho
 
 ```
 pip install modal && modal token new
-modal run h3_app.py::fetch                                   # once, about 51 GB of model files into a Modal Volume (+ ~42 GB: the two hybrid H3 models, docs/H3.md)
+modal run h3_app.py::fetch                                   # once, about 51 GB of model files into a Modal Volume (+ ~42 GB hybrid H3, ~23 GB film, ~9 GB 3D model, ~5 GB 3D scan; docs/H3.md)
 modal run h3_app.py::new   --video clip.mp4 --photo face.png --consent yes --length 6
 modal run h3_app.py::check --job <id printed above>          # small GPU: mask preview (cyan = regenerated)
 modal run h3_app.py::swap  --job <id>                        # big GPU, the paid step

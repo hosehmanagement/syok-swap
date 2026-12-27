@@ -1,0 +1,58 @@
+# The 3D scan image's COMPLETE pip list (h3_app.scan_image installs it with --no-deps; licences in THIRD-PARTY.md).
+# Resolved for Python 3.12 / Linux x86_64 on 27 Dec 2026. Built separately from pinned git commits (h3_app.py): gsplat,
+# mapanything. Left out on purpose (never imported by the scan): torchaudio, matplotlib, scikit-learn, rerun-sdk, minio,
+# torchmetrics, termcolor (uniception lists them), and plyfile (GPL), pillow-heif (bundles GPL x265) and the rest of
+# MapAnything's own list.
+antlr4-python3-runtime==4.9.3
+certifi==2026.11.20
+charset-normalizer==3.5.3
+einops==0.8.1
+filelock==4.7.0
+fsspec==2026.9.0
+hf-xet==1.8.2
+huggingface-hub==0.36.0
+hydra-core==1.3.2
+idna==3.22
+jaxtyping==0.3.2
+jinja2==3.1.6
+markdown-it-py==4.4.0
+markupsafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+networkx==3.7
+ninja==1.13.0
+numpy==1.26.4
+nvidia-cublas-cu12==12.4.5.8
+nvidia-cuda-cupti-cu12==12.4.127
+nvidia-cuda-nvrtc-cu12==12.4.127
+nvidia-cuda-runtime-cu12==12.4.127
+nvidia-cudnn-cu12==9.1.0.70
+nvidia-cufft-cu12==11.2.1.3
+nvidia-curand-cu12==10.3.5.147
+nvidia-cusolver-cu12==11.6.1.9
+nvidia-cusparse-cu12==12.3.1.170
+nvidia-cusparselt-cu12==0.6.2
+nvidia-nccl-cu12==2.21.5
+nvidia-nvjitlink-cu12==12.4.127
+nvidia-nvtx-cu12==12.4.127
+omegaconf==2.3.1
+opencv-python-headless==4.10.0.84
+packaging==26.4
+pillow==11.3.0
+pygments==2.21.1
+pyyaml==6.0.5
+requests==2.34.2
+rich==14.1.0
+safetensors==0.6.2
+setuptools==84.2.1
+sympy==1.13.1
+timm==1.0.20
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124
+tqdm==4.70.2
+triton==3.2.0
+typing-extensions==4.16.0
+uniception==0.1.7
+urllib3==2.8.1
+wadler-lindig==0.1.8
+wheel==0.48.0

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       fetch_models:
-        description: "Also download the model files into your Modal Volume: ~51 GB, plus ~42 GB for the two hybrid H3 models, ~23 GB for the film clip job and ~9 GB for the 3D model job (CPU only; files already there are not downloaded twice)"
+        description: "Also download the model files into your Modal Volume: ~51 GB, plus ~42 GB for the two hybrid H3 models, ~23 GB for the film clip job ~9 GB for the 3D model job and ~5 GB for the 3D scan job (CPU only; files already there are not downloaded twice)"
         type: boolean
         default: false
 permissions:
