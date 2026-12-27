@@ -1,6 +1,8 @@
 name: test the Syok 3D engine on my Modal
 # 3D Studio's own photo-to-3D engine (github.com/syok-labs/syok-3d-studio, folder engine/), a separate Modal app "syok-3d-engine".
-# It is here only because this private repository already holds the two Modal secrets. Nothing of Syok Swap is used, changed or deployed.
+# It is here only because this repository already holds the two Modal secrets. Nothing of Syok Swap is used, changed or deployed.
+# This repository is public, so its run logs are too: they show the Modal workspace name, the address (locked, answers 401), the test
+# picture and the test model. GitHub masks the two secrets. Never use a personal photo here.
 # Starts by hand only. Everything before the last step is free of graphics-card time; the last step makes ONE model.
 on:
   workflow_dispatch:
