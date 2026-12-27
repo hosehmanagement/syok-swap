@@ -17,12 +17,16 @@ for what is measured and what is not. The web endpoint (web(), h3_api.py) is the
 Film clips (POST /film -> film_job): start picture, optional end picture and a sentence -> a clip with MiniMax H3's
 first-and-last-frame model, on the swap's GPU. `fetch` downloads its two files too (--no-film to skip them).
 
+3D models (POST /mesh -> mesh_job): one picture -> one textured .glb with TRELLIS.2 (ComfyUI's own nodes), on the swap's GPU
+type. `fetch` downloads its files too (--no-mesh to skip them).
+
 Settings chosen at deploy/run time through environment variables (read where `modal deploy` / `modal run` runs):
     SYOK_H3_GPU          GPU for the swap (default "L40S"; openjutsu was only tested on a 16 GB RTX 4060 Ti + 64 GB RAM)
     SYOK_H3_CHECK_GPU    GPU for the mask check (default "L4")
     SYOK_H3_FACES_GPU    GPU for Fix faces (default: the swap's GPU, see faces_job)
     SYOK_H3_FACES_MINUTES  hard cap on one Fix faces run (default 120)
     SYOK_H3_FILM_MINUTES   hard cap on one film clip run (default 60)
+    SYOK_H3_MESH_MINUTES   hard cap on one 3D model run (default 45)
     SYOK_H3_REGION       optional Modal region(s), comma separated, e.g. "ap" or "ap-southeast". Unset = no pin (Modal picks).
                          Modal bills a region pin at 1.15x (broad, e.g. "ap") or 1.75x (narrow, e.g. "ap-southeast") of the
                          base price, and whether the user's Modal plan may pin a region at all is NOT verified: see docs/H3.md.
@@ -97,6 +101,7 @@ GPU_IDLE_SECONDS = int(os.environ.get("SYOK_H3_GPU_IDLE_SECONDS", "60"))
 SWAP_MINUTES = int(os.environ.get("SYOK_H3_SWAP_MINUTES", "240"))   # hard cap on the paid GPU step (the first live test sets 45)
 FACES_MINUTES = int(os.environ.get("SYOK_H3_FACES_MINUTES", "120"))  # openjutsu: 17 s at 768p took ~28 min on a 4060 Ti
 FILM_MINUTES = int(os.environ.get("SYOK_H3_FILM_MINUTES", "60"))     # hard cap on one film clip run (not measured yet)
+MESH_MINUTES = int(os.environ.get("SYOK_H3_MESH_MINUTES", "45"))     # hard cap on one 3D model run (not measured yet)
 REGION = [r.strip() for r in os.environ.get("SYOK_H3_REGION", "").split(",") if r.strip()] or None
 HF_SECRET = os.environ.get("SYOK_H3_HF_SECRET", "").strip()
 SECRETS = [modal.Secret.from_name(HF_SECRET)] if HF_SECRET else []
@@ -132,6 +137,7 @@ image = (
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")                     # probe() (ffprobe)
     .add_local_dir(HERE / "workflows" / "openjutsu", "/opt/syok/workflows/openjutsu")
     .add_local_dir(HERE / "workflows" / "film", "/opt/syok/workflows/film")
+    .add_local_dir(HERE / "workflows" / "mesh", "/opt/syok/workflows/mesh")
 )
 light = (
     modal.Image.debian_slim(python_version="3.12")
@@ -145,6 +151,7 @@ light = (
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
     .add_local_dir(HERE / "workflows" / "openjutsu", "/opt/syok/workflows/openjutsu")
+    .add_local_file(HERE / "licenses" / "DINOv3-LICENSE.md", "/opt/syok/licenses/DINOv3-LICENSE.md")   # fetch_mesh_models
 )
 
 
@@ -188,8 +195,8 @@ def _start_comfy(job_dir, extra_args=()):
     raise RuntimeError("ComfyUI did not start within 10 minutes.")
 
 
-def _run_graph(eng, job_dir, graph, node_id, timeout_s, extra_args=()):
-    """Submit, wait, return the file the node made. Commits the jobs Volume every minute so checkpoints are kept."""
+def _run_graph(eng, job_dir, graph, node_id, timeout_s, extra_args=(), suffix=".mp4"):
+    """Submit, wait, return the `suffix` file the node made. Commits the jobs Volume every minute so checkpoints are kept."""
     proc, folders = _start_comfy(job_dir, extra_args)
     since = time.time()
     try:
@@ -207,10 +214,11 @@ def _run_graph(eng, job_dir, graph, node_id, timeout_s, extra_args=()):
             if state == "error":
                 raise RuntimeError("ComfyUI error: " + eng.history_error(entry))
             if state == "success":
-                files = [p for p in eng.output_files(entry, node_id, folders) if p.suffix.lower() == ".mp4"]
-                found = files[0] if files else eng.newest_mp4(folders["output"], since) or eng.newest_mp4(folders["temp"], since)
+                files = [p for p in eng.output_files(entry, node_id, folders) if p.suffix.lower() == suffix]
+                found = files[0] if files else (eng.newest_mp4(folders["output"], since, suffix)
+                                                or eng.newest_mp4(folders["temp"], since, suffix))
                 if not found:
-                    raise RuntimeError("ComfyUI finished but no MP4 was found for node " + str(node_id))
+                    raise RuntimeError(f"ComfyUI finished but no {suffix} file was found for node {node_id}")
                 return found
             if time.time() - last_commit > 60:
                 jobs.commit()
@@ -311,6 +319,34 @@ def film_job(job: str):
     return eng.status(JOBS, job)
 
 
+@app.function(image=image, gpu=GPU_SWAP, region=REGION, memory=32768, volumes={MODELS: models, JOBS: jobs},
+              timeout=MESH_MINUTES * 60, max_containers=1, scaledown_window=GPU_IDLE_SECONDS)
+def mesh_job(job: str):
+    """The paid 3D model run (POST /mesh): one press = one run, the .glb is the job's "swap" result."""
+    eng = _eng()
+    jobs.reload()
+    models.reload()
+    d = Path(JOBS) / job
+    eng.begin(JOBS, job, "swap")
+    jobs.commit()
+    try:
+        missing = eng.mesh_missing(MODELS)
+        if missing:
+            raise ValueError("Model files are missing on your Modal account: " + ", ".join(missing) + ". Run the fetch step.")
+        graph = eng.mesh_graph_for(JOBS, job)
+        # ComfyUI's own nodes only; --disable-metadata keeps the graph out of the .glb the person downloads
+        produced = _run_graph(eng, d, graph, eng.MESH_NODES["save"], MESH_MINUTES * 60 - 300,
+                              extra_args=("--disable-all-custom-nodes", "--disable-metadata"), suffix=".glb")
+        eng.finish(JOBS, job, "swap", produced)
+    except Exception as e:
+        eng.fail(JOBS, job, "swap", str(e) if isinstance(e, ValueError)
+                 else "The 3D model failed. Press again to make a new one.")
+        raise
+    finally:
+        jobs.commit()
+    return eng.status(JOBS, job)
+
+
 @app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
 def fetch_models(sources: dict, hybrids: list = None):
     """Download each model file straight into the models Volume (huggingface_hub, inside Modal; nothing on any PC).
@@ -392,6 +428,40 @@ def fetch_film_models():
     return got
 
 
+@app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
+def fetch_mesh_models():
+    """Download what a 3D model run needs and is not on the Volume yet (CPU only): each file from its pinned revision, size
+    and sha256 checked. The DINOv3 licence is put beside the DINOv3 weights."""
+    eng = _eng()
+    from huggingface_hub import hf_hub_download
+    models.reload()
+    flag = Path(MODELS) / eng.MESH_FETCH_FLAG
+    flag.write_text(str(time.time()))
+    models.commit()
+    tmp = Path(MODELS) / ".partial-mesh"             # its own folder: the other fetches remove theirs when they end
+    got = []
+    try:
+        licence = Path(MODELS) / "clip_vision" / eng.MESH_LICENCE_FILE
+        licence.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path("/opt/syok/licenses") / eng.MESH_LICENCE_FILE, licence)
+        for m, s in eng.mesh_downloads():
+            dest = Path(MODELS) / m["folder"] / m["file"]
+            if dest.is_file():
+                got.append(f"{m['folder']}/{m['file']} (already there)")
+                continue
+            p = Path(hf_hub_download(s["repo_id"], s["path_in_repo"], revision=s["revision"], local_dir=str(tmp)))
+            eng.verify_download(p, s)                # wrong size or sha256: the file is deleted and the fetch fails
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), dest)
+            models.commit()
+            got.append(f"{m['folder']}/{m['file']} (size and sha256 checked)")
+        shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        flag.unlink(missing_ok=True)
+        models.commit()
+    return got
+
+
 @app.function(image=light, volumes={MODELS: models}, cpu=2, timeout=1800)
 def model_sizes(sha: bool = False):
     """Size of every expected model file on the Volume (bytes), the hybrids and film files included, so a short or missing download is
@@ -400,7 +470,7 @@ def model_sizes(sha: bool = False):
     eng = _eng()
     models.reload()
     files = []
-    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES + eng.FILM_MODEL_FILES:
+    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES + eng.FILM_MODEL_FILES + eng.MESH_MODEL_FILES:
         f = Path(MODELS) / m["folder"] / m["file"]
         row = {"name": f"{m['folder']}/{m['file']}", "bytes": f.stat().st_size if f.is_file() else None}
         if m.get("model"):
@@ -411,6 +481,11 @@ def model_sizes(sha: bool = False):
         elif m["file"] in eng.FILM_MODEL_SOURCES:
             want = eng.FILM_MODEL_SOURCES[m["file"]]
             row.update(model=eng.FILM_MODEL, want_bytes=want["size"], want_sha256=want["sha256"])
+            if sha and f.is_file():
+                row["sha256"] = eng.sha256_of(f)
+        elif m["file"] in eng.MESH_MODEL_SOURCES:
+            want = eng.MESH_MODEL_SOURCES[m["file"]]
+            row.update(model=eng.MESH_MODEL, want_bytes=want["size"], want_sha256=want["sha256"])
             if sha and f.is_file():
                 row["sha256"] = eng.sha256_of(f)
         files.append(row)
@@ -426,6 +501,7 @@ def weights_report():
     out = {"app": "syok-swap-h3", "weights": eng.weights_state(MODELS), "faces": eng.weights_state(MODELS, stages=("faces",))}
     out["models"] = {k: eng.weights_state(MODELS, model=k) for k in eng.MODEL_CHOICES}
     out["film"] = eng.film_weights_state(MODELS)
+    out["mesh"] = eng.mesh_weights_state(MODELS)
     return out
 
 
@@ -505,22 +581,27 @@ def web():
                                model_weights_state=lambda m: eng.weights_state(MODELS, model=m),
                                spawn_model_weights=lambda m: fetch_models.spawn({}, [m]), spawn_film=film_job.spawn,
                                film_weights_state=lambda: eng.film_weights_state(MODELS),
-                               spawn_film_weights=fetch_film_models.spawn)
+                               spawn_film_weights=fetch_film_models.spawn, spawn_mesh=mesh_job.spawn,
+                               mesh_weights_state=lambda: eng.mesh_weights_state(MODELS),
+                               spawn_mesh_weights=fetch_mesh_models.spawn)
 
 
 # ---------------------------------------------------------------- local entry points
 
 @app.local_entrypoint()
-def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True):
+def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True, mesh: bool = True):
     """--sources (optional): a JSON file {file: {"repo_id": "owner/name", "path_in_repo": "...", "revision": "..."}} that
     overrides the verified sources built into h3_engine.MODEL_SOURCES. Without it the built-in sources are used.
     --models: the hybrid H3 models to fetch too (comma separated; "" = none). Default: both hybrids (about 42 GB).
-    --film (default) / --no-film: the film clip files too (about 23 GB)."""
+    --film (default) / --no-film: the film clip files too (about 23 GB).
+    --mesh (default) / --no-mesh: the 3D model files too (about 9 GB)."""
     override = json.loads(Path(sources).read_text()) if sources else {}
     chosen = [m.strip() for m in models.split(",") if m.strip()]
     print("\n".join(fetch_models.remote(override, chosen)))
     if film:
         print("\n".join(fetch_film_models.remote()))
+    if mesh:
+        print("\n".join(fetch_mesh_models.remote()))
 
 
 @app.local_entrypoint()

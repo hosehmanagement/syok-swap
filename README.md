@@ -6,6 +6,8 @@ Replace the person in a video with a character from **one photo**. Open, self-ho
   `h3_app.py`, `h3_api.py`). Modal app name: `syok-swap-h3`. Details: `docs/H3.md`.
 - **Fix faces (optional, opt-in, paid):** openjutsu's Fix faces on the finished swap. It uses the InsightFace `buffalo_l`
   face model, which is for non-commercial research use only (and AGPL-3.0 YOLO weights), so it never runs by itself.
+- **3D object from one picture:** TRELLIS.2 through ComfyUI's own nodes (`POST /mesh` -> a textured `.glb`), no country
+  limit. Built with DINOv3 ([its licence](licenses/DINOv3-LICENSE.md)). Details: `docs/H3.md`.
 - **Licence territory:** MiniMax H3's licence excludes the US, the EU, the UK and South Korea. The web API refuses those
   countries (fail closed) on the router's `X-Syok-Country` header plus a tick box; this is a safeguard, not legal
   compliance. See `docs/H3_TERRITORY.md`.

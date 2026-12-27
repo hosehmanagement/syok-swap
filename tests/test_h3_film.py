@@ -167,8 +167,8 @@ def test_a_film_run_that_died_reads_as_failed_after_its_own_cap(tmp_path):
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 pytest.importorskip("multipart")
-from fastapi.testclient import TestClient
 import h3_api
+from test_h3_api import RouterClient
 
 
 class Rig:
@@ -182,7 +182,7 @@ class Rig:
                   spawn_film_weights=self.fetch_film) if wired else {}
         app = h3_api.build_h3_app(self.root, lambda j: None, self.swap, lambda: None, lambda: "missing",
                                   spawn_faces=self.faces, faces_weights_state=lambda: "ready", **kw)
-        self.c = TestClient(app)
+        self.c = RouterClient(app)
 
     def film(self, job):
         self.calls["film"] += 1

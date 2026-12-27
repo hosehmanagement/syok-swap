@@ -9,9 +9,8 @@ Territory (H3 Community License excludes the US, the EU, the UK and South Korea;
     h3_territory.check_country and FAILS CLOSED: a missing, empty, malformed, "XX" (unknown) or "T1" (Tor) value, or a
     blocked country, is refused with 451 {"error": "territory", ...}.
     Checked on: POST /swap (header AND the tick box territory=yes), POST /generate/{job} (the paid H3 run), POST
-    /fixfaces/{job} (the optional paid H3 face run) and POST /setup (downloads the H3 model files). Not checked on /health,
-    /status, /mask, /result, /faces and DELETE /job, so a user can always read and delete their own job (the router checks
-    the country on every route anyway).
+    /fixfaces/{job} (the optional paid H3 face run), POST /setup (downloads the H3 model files) and, for every job that is
+    not a mesh job, GET /status, /mask, /result, /faces and DELETE /job (see SAFETY RULE below). Not checked on /health.
 
 Routes:
     GET    /health          -> {"ok", "app": "syok-swap-h3", "version", "engine", "weights", "label", "territory",
@@ -40,6 +39,19 @@ Film clip (start picture, optional end picture, one sentence -> a clip; MiniMax 
                             409 {"weights": "downloading", ...} and their download (CPU only) starts once. No consent box.
     The job is read with GET /status (the same shape, "kind": "film"; the paid run is the "swap" stage), GET /result and
     DELETE /job. /generate and /fixfaces refuse it (409). /health gains "film".
+
+3D model (one picture -> one textured .glb; TRELLIS.2, MIT: NO country check and NO territory tick on this route):
+    POST   /mesh            multipart: picture (jpg/png/webp, at most 10 MB), detail ("standard", the default, or "high"),
+                            seed (optional) -> {"job", "state": "queued", "estimate"}; the PAID run starts at once. A bad or
+                            missing field: 400 {"error", "message"}. Model files not there yet: 409
+                            {"weights": "downloading", ...} and their download (CPU only) starts once.
+    The job is read with GET /status ("kind": "mesh"; the paid run is the "swap" stage), GET /result (model/gltf-binary,
+    syok-mesh-{job}.glb) and DELETE /job. /health gains "mesh".
+
+SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh job is served
+without the country header. A MiniMax H3 swap or film job is NOT: without the header it is 404 "Unknown job." (the Syok
+router's mesh routes send no header, and they must find no H3 job), and with a blocked or malformed one it is 451. POST /swap,
+/film, /generate, /fixfaces and /setup keep their territory gate, and /mesh can only ever make a mesh job.
 
 Fix faces licence note (shown to the user by the web card too): it uses the InsightFace buffalo_l face model, licensed for
 non-commercial research only, and Ultralytics YOLO weights (AGPL-3.0). That is why it is opt-in and never automatic.
@@ -82,7 +94,24 @@ def film_estimate(request):
             "swap_minutes": None, "basis": FILM_ESTIMATE_BASIS}
 
 
+MESH_UNAVAILABLE = "3D models are not set up on this engine."
+MESH_DOWNLOADING = ("The 3D model files (about 9 GB) are not on your Modal account yet. They are downloading (CPU only, no "
+                    "GPU). Try again in about half an hour.")
+MESH_ESTIMATE_BASIS = ("Not measured yet: no 3D model run has been timed, so there is no time or cost figure. Modal bills "
+                       "the exact amount to your own account.")
+
+
+def mesh_estimate(request):
+    """The swap estimate's shape where it fits, with no number that was not measured."""
+    d = h3.MESH_DETAILS[request["detail"]]
+    return {"approx": True, "clips": 1, "detail": request["detail"], "resolution": d["resolution"], "faces": d["faces"],
+            "texture_size": h3.MESH_TEXTURE_SIZE, "check_minutes": None, "swap_minutes": None,
+            "basis": MESH_ESTIMATE_BASIS}
+
+
 def job_estimate(st):
+    if st["kind"] == "mesh":
+        return mesh_estimate(st["request"])
     return film_estimate(st["request"]) if st["kind"] == "film" else estimate(st["request"], st["clips"])
 
 
@@ -128,14 +157,15 @@ def estimate(request, clips):
 def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, before_read=lambda: None,
                  after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None,
                  model_weights_state=None, spawn_model_weights=None, spawn_film=None, film_weights_state=None,
-                 spawn_film_weights=None):
+                 spawn_film_weights=None, spawn_mesh=None, mesh_weights_state=None, spawn_mesh_weights=None):
     """`spawn_check(job)` / `spawn_swap(job)` / `spawn_faces(job)` start the GPU steps, `spawn_weights()` starts the model
     download (it fetches every missing file, the Fix faces ones included, never the hybrids), `weights_state()` and
     `faces_weights_state()` -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files).
     `model_weights_state(model)` / `spawn_model_weights(model)`: the same for one hybrid H3 model file; without them only
     the original model (ref2va) is offered. `probe(path)` reads the video (swapkit.probe by default). Without `spawn_faces`
     the Fix faces routes answer 501. `spawn_film(job)`, `film_weights_state()` and `spawn_film_weights()` do the same for
-    film clips; without them POST /film answers 501 and /health has no "film"."""
+    film clips; without them POST /film answers 501 and /health has no "film". `spawn_mesh(job)`, `mesh_weights_state()` and
+    `spawn_mesh_weights()` are the same for 3D models (POST /mesh, /health "mesh")."""
     from fastapi import FastAPI, File, Form, Header, Request, UploadFile
     from fastapi.responses import FileResponse, JSONResponse
 
@@ -161,6 +191,17 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
 
     film_on = None not in (spawn_film, film_weights_state, spawn_film_weights)
 
+    mesh_on = None not in (spawn_mesh, mesh_weights_state, spawn_mesh_weights)
+
+    def open_job(job, country_header):
+        """The SAFETY RULE for the routes that read or delete a job, decided by the job's own recorded kind (see the module
+        text). Call it after before_read(). An unknown id raises 404 here."""
+        if h3.is_mesh_job(root, job) or h3.is_other_engine_job(root, job):
+            return
+        if country_header is None:
+            raise tsvc.JobError("Unknown job.", 404)
+        territory_gate(country_header)
+
     def model_query(request):
         values = request.query_params.getlist("model")
         if len(values) > 1:
@@ -180,7 +221,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         before_read()
         film = {"film": {"ready": film_weights_state() == "ready", "resolutions": list(h3.PRESETS),
                          "seconds": {k: (int(v) if v == int(v) else v) for k, v in h3.FILM_SECONDS.items()}}} if film_on else {}
-        return {**film, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
+        mesh = {"mesh": {"ready": mesh_weights_state() == "ready", "details": list(h3.MESH_DETAILS)}} if mesh_on else {}
+        return {**film, **mesh, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
                 "label": terr.ENGINE_LABEL, "territory": TERRITORY_SUMMARY,
                 "limits": {"video_mb": tsvc.MAX_VIDEO_BYTES // 2**20, "photo_mb": tsvc.MAX_PHOTO_BYTES // 2**20,
                            "seconds": int(h3.MAX_SECTION_SECONDS), "keep_days": tsvc.JOB_TTL_SECONDS // 86400},
@@ -279,15 +321,47 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
             return film_error("The film clip could not start on your Modal account. Try again.", 500)
         return {"job": job, "state": "queued", "estimate": film_estimate(meta["request"])}
 
+    @app.post("/mesh")
+    async def mesh(picture: UploadFile = File(None), detail: str = Form(""), seed: str = Form("")):
+        # No country header and no tick: TRELLIS.2 has no country limit. Only a mesh job can come out of this route.
+        if not mesh_on:
+            return film_error(MESH_UNAVAILABLE, 501)
+        try:
+            # every field is checked before anything is downloaded, stored or started
+            h3.normalize_mesh(detail, seed)
+            data = None if picture is None else await picture.read(h3.MESH_MAX_PICTURE_BYTES + 1)
+            h3.read_mesh_picture(data)
+            before_read()
+            state = mesh_weights_state()
+            if state != "ready":
+                if state == "missing":
+                    spawn_mesh_weights()
+                return film_error(MESH_DOWNLOADING, 409, weights="downloading")
+            job = h3.new_mesh_job(root, data, detail, seed)
+        except tsvc.JobError as e:
+            return film_error(str(e), e.status)
+        h3.start_mesh(root, job)
+        after_write()
+        try:
+            spawn_mesh(job)
+        except Exception:
+            h3.fail(root, job, "swap", "The 3D model could not start: nothing was generated. Press again.")
+            after_write()
+            return film_error("The 3D model could not start on your Modal account. Try again.", 500)
+        return {"job": job, "state": "queued",
+                "estimate": mesh_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
+
     @app.get("/status/{job}")
-    def status(job: str):
+    def status(job: str, x_syok_country: str = Header(None)):
         before_read()
+        open_job(job, x_syok_country)
         st = h3.status(root, job)
         return {**st, "estimate": job_estimate(st)}
 
     @app.get("/mask/{job}")
-    def mask(job: str):
+    def mask(job: str, x_syok_country: str = Header(None)):
         before_read()
+        open_job(job, x_syok_country)
         return FileResponse(h3.result_path(root, job, "check"), media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
     @app.post("/generate/{job}")
@@ -305,10 +379,14 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"state": "queued", "resume": resume}
 
     @app.get("/result/{job}")
-    def result(job: str):
+    def result(job: str, x_syok_country: str = Header(None)):
         before_read()
+        open_job(job, x_syok_country)
         path = h3.result_path(root, job, "swap")
-        if h3.status(root, job)["kind"] == "film":         # no model header: the router names files after swap models only
+        kind = h3.status(root, job)["kind"]
+        if kind == "mesh":
+            return FileResponse(path, media_type="model/gltf-binary", filename=f"syok-mesh-{job}.glb")
+        if kind == "film":         # no model header: the router names files after swap models only
             return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-film-{job}.mp4")
         return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-{job}.mp4",
                             headers={MODEL_HEADER: h3.stage_model(root, job, "swap")})
@@ -346,15 +424,17 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"state": "queued"}
 
     @app.get("/faces/{job}")
-    def faces(job: str):
+    def faces(job: str, x_syok_country: str = Header(None)):
         before_read()
+        open_job(job, x_syok_country)
         path = h3.result_path(root, job, "faces")
         return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-faces-{job}.mp4",
                             headers={MODEL_HEADER: h3.stage_model(root, job, "faces")})
 
     @app.delete("/job/{job}")
-    def delete(job: str):
+    def delete(job: str, x_syok_country: str = Header(None)):
         before_read()
+        open_job(job, x_syok_country)
         tsvc.delete_job(root, job)
         after_write()
         return {"deleted": True}

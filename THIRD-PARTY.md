@@ -23,3 +23,15 @@
   `video_minimax_h3_i2v.json` (Comfy-Org/workflow_templates, MIT, Copyright (c) Comfy Org). It loads MiniMax H3's
   first-and-last-frame weights and the lightx2v turbo LoRA (both from Comfy-Org/MiniMax-H3, MiniMax H3 Community License).
   Details: `workflows/film/README.md`.
+- 3D model job (`workflows/mesh/mesh.api.json`, ComfyUI's own nodes only): node chain follows ComfyUI's official template
+  `3d_pixal3d_trellis2_image_to_model.json` (Comfy-Org/workflow_templates, MIT, Copyright (c) Comfy Org). The official
+  microsoft/TRELLIS.2 code is NOT used (it needs NVIDIA's non-commercial nvdiffrast and nvdiffrec). Weights, downloaded into
+  the user's own Modal Volume, not stored here (licences read 27 Dec 2026):
+  - TRELLIS.2 (`Comfy-Org/TRELLIS.2`, from `microsoft/TRELLIS.2-4B`): MIT, <https://huggingface.co/microsoft/TRELLIS.2-4B>.
+  - BiRefNet (`Comfy-Org/BiRefNet`, from `ZhengPeng7/BiRefNet`): MIT, <https://huggingface.co/Comfy-Org/BiRefNet> and
+    <https://github.com/ZhengPeng7/BiRefNet>.
+  - DINOv3 ViT-L (`clip_vision/dino_v3_vit_l.safetensors`): Meta's **DINOv3 License**,
+    <https://ai.meta.com/resources/models-and-libraries/dinov3-license/>, copied in `licenses/DINOv3-LICENSE.md` and put
+    beside the weights on the Volume. Worldwide and royalty-free, no non-commercial limit; it forbids military or warfare
+    uses and the development or use of guns or illegal weapons (and other uses Trade Controls prohibit); whoever passes the
+    weights on must pass the licence on and show "Built with DINOv3". **Built with DINOv3.**

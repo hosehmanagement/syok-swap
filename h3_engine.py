@@ -27,6 +27,9 @@ a checkpoint there, keyed by the Swap Plan's run name, which depends on the inpu
 after an error (same files, same settings) therefore continues from the last finished clip (openjutsu README: "Running the
 same inputs again resumes from the last finished clip"). The settings are frozen at upload, so a resume cannot change them.
 
+A mesh job (meta["task"] == "mesh": one picture -> a textured .glb with TRELLIS.2) also uses the "swap" stage for its one
+paid run and writes mesh.glb. Its files: picture.png, mesh.glb, graph_swap.json.
+
 A film job (meta["task"] == "film": start picture, optional end picture, one sentence -> a clip) uses the "swap" stage for its
 one paid run and writes h3.mp4; it has no mask check or Fix faces. Its files: start.png, end.png, h3.mp4, graph_swap.json.
 
@@ -677,23 +680,27 @@ def normalize_film(prompt, resolution=None, length=None, seed=None):
     if length is None or length == "":
         length = FILM_SECONDS["default"]
     length = _number(length, "Length", FILM_SECONDS["min"], FILM_SECONDS["max"])
+    return {"prompt": prompt, "resolution": resolution, "length": length, "seed": _seed(seed)}
+
+
+def _seed(seed):
+    """The seed field of POST /film and /mesh: empty = a random one."""
     if seed is None or str(seed).strip() == "":
-        seed = uuid.uuid4().int & MAX_SEED
-    else:
-        text = str(seed).strip()
-        if not re.fullmatch(r"\d{1,10}", text) or int(text) > MAX_SEED:
-            raise JobError(f"Seed must be a whole number from 0 to {MAX_SEED}.")
-        seed = int(text)
-    return {"prompt": prompt, "resolution": resolution, "length": length, "seed": seed}
+        return uuid.uuid4().int & MAX_SEED
+    text = str(seed).strip()
+    if not re.fullmatch(r"\d{1,10}", text) or int(text) > MAX_SEED:
+        raise JobError(f"Seed must be a whole number from 0 to {MAX_SEED}.")
+    return int(text)
 
 
-def read_picture(data, name):
+def read_picture(data, name, max_bytes=None):
     """(png bytes, width, height) of an uploaded jpg / png / webp. Re-saved as PNG with the camera's rotation applied, so
     the size measured here is the size ComfyUI loads."""
     if not data:
         raise JobError(f"Add the {name} picture.")
-    if len(data) > tsvc.MAX_PHOTO_BYTES:
-        raise JobError(f"The {name} picture is larger than {tsvc.MAX_PHOTO_BYTES // 2**20} MB.")
+    max_bytes = max_bytes or tsvc.MAX_PHOTO_BYTES
+    if len(data) > max_bytes:
+        raise JobError(f"The {name} picture is larger than {max_bytes // 2**20} MB.")
     kind = (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
             or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if kind else None
@@ -726,12 +733,129 @@ def film_graph(s, start_name, end_name=None, source=None):
     return g
 
 
+# ---------------------------------------------------------------- mesh job (POST /mesh): one picture -> one textured 3D object
+# TRELLIS.2 as ComfyUI's OWN built-in nodes (core only, no node pack). NOT the official microsoft/TRELLIS.2 code, which needs
+# NVIDIA's non-commercial nvdiffrast / nvdiffrec; NOT Pixal3D and NOT MoGe. TRELLIS.2 is MIT, so no country limit applies.
+# Graph: workflows/mesh/mesh.api.json (sources in workflows/mesh/README.md). Sizes and sha256 below are the Hugging Face API's
+# LFS values at the pinned revisions, read on 27 Dec 2026; no weights were downloaded.
+
+MESH_TASK = "mesh"                              # meta["task"]; GET /status says "kind": "mesh"
+MESH_WORKFLOW = Path(__file__).resolve().parent / "workflows" / "mesh" / "mesh.api.json"
+MESH_FETCH_FLAG = ".h3-mesh-fetch-started"      # in the models Volume root while h3_app.fetch_mesh_models runs
+MESH_REPO, MESH_REVISION = "Comfy-Org/TRELLIS.2", "430a9d09b2416687018c8fe8edced2ad4858a439"
+MESH_BG_REPO, MESH_BG_REVISION = "Comfy-Org/BiRefNet", "884af709e9b795d89dafbf97f29c8d6a2386f5c6"
+
+
+def _mesh_file(folder, file, size, sha256, repo=MESH_REPO, revision=MESH_REVISION):
+    return ({"folder": folder, "file": file, "for": ("mesh",)},
+            {"repo_id": repo, "path_in_repo": f"{folder}/{file}", "revision": revision, "size": size, "sha256": sha256})
+
+
+_MESH = [
+    _mesh_file("diffusion_models", "trellis_2_int8_convrot.safetensors", 5253048192,
+               "d01952ad137213f6a868f86b6b877026276f84af5eec23069217475a0bad3a31"),
+    _mesh_file("vae", "trellis_2_shape_vae_bf16.safetensors", 1095844024,
+               "de0cb4949a76c59ee5c091a995a69bcc8c51d5aeda939f0c641a50d2a72341f4"),
+    _mesh_file("vae", "trellis_2_texture_vae_bf16.safetensors", 948461364,
+               "714e5ebf094a610e12a8e3b5175c18a62f37f6ea4218acb6073644456b73ab0e"),
+    _mesh_file("clip_vision", "dino_v3_vit_l.safetensors", 1212559776,       # Meta's DINOv3 licence: licenses/
+               "5cb785e458de7c460579082418af81f5c62380c181599344bdc60898c63468ee"),
+    _mesh_file("background_removal", "birefnet.safetensors", 444473596,
+               "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154", MESH_BG_REPO, MESH_BG_REVISION),
+]
+MESH_MODEL_FILES = [m for m, _ in _MESH]
+MESH_MODEL_SOURCES = {m["file"]: s for m, s in _MESH}
+MESH_TOTAL_BYTES = sum(s["size"] for s in MESH_MODEL_SOURCES.values())
+MESH_LICENCE_FILE = "DINOv3-LICENSE.md"         # in licenses/; copied beside the DINOv3 weights on the Volume
+MESH_ENGINE = "trellis.2"
+MESH_MODEL = "trellis2"                         # what GET /status reports as a mesh job's model
+MESH_MODEL_LABEL = "TRELLIS.2"
+# resolution: Trellis2UpsampleStage.target_resolution (the node's own range is 1024 to 2048; the template uses 1536).
+# faces: DecimateMesh.target_face_count (the node's default is 200,000; the template uses 700,000). Textures stay 2048 px for
+# both: with 4096 px textures the .glb could pass the 50 MB that Open World's import accepts (not measured).
+MESH_DETAILS = {"standard": {"resolution": 1024, "faces": 100_000}, "high": {"resolution": 1536, "faces": 300_000}}
+MESH_DEFAULT_DETAIL = "standard"
+MESH_TEXTURE_SIZE = 2048
+MESH_MAX_PICTURE_BYTES = 10 * 1024 * 1024
+# Node ids in workflows/mesh/mesh.api.json.
+MESH_NODES = {"picture": "1", "bgModel": "2", "crop": "4", "dino": "5", "unet": "7", "shapeVae": "13", "textureVae": "14",
+              "samplers": ["16", "19", "21", "23"], "upsample": "20", "decimate": "27", "save": "35"}
+MESH_CAP_MINUTES = 45                           # h3_app.MESH_MINUTES default: the hard cap on the paid run
+MESH_STUCK_MESSAGE = ("The 3D model stopped without finishing (Modal's time limit, a restart, or no credit left). Press "
+                      "again to make a new one.")
+
+
+def mesh_downloads():
+    """[(file entry, source)] of the mesh job's files. A source without a pinned revision, size and sha256 is refused."""
+    out = []
+    for m in MESH_MODEL_FILES:
+        s = MESH_MODEL_SOURCES.get(m["file"]) or {}
+        if not (s.get("revision") and s.get("size") and s.get("sha256") and s.get("repo_id")):
+            raise ValueError(f"{m['file']}: a mesh source needs a pinned revision, size and sha256.")
+        out.append((m, s))
+    return out
+
+
+def mesh_missing(models_dir):
+    return [f"{m['folder']}/{m['file']}" for m in MESH_MODEL_FILES
+            if not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
+
+
+def mesh_weights_state(models_dir, now=None, stale=None):
+    """"ready" | "downloading" (the mesh fetch holds its start flag) | "missing"."""
+    if not mesh_missing(models_dir):
+        return "ready"
+    stale = FETCH_STALE_SECONDS if stale is None else stale
+    return "downloading" if fetch_running(models_dir, now, stale, MESH_FETCH_FLAG) else "missing"
+
+
+def normalize_mesh(detail=None, seed=None):
+    """Check the text fields of POST /mesh. No seed = a random one, so pressing again gives a new take."""
+    detail = detail or MESH_DEFAULT_DETAIL
+    if detail not in MESH_DETAILS:
+        raise JobError("Detail must be standard or high.")
+    return {"detail": detail, "seed": _seed(seed)}
+
+
+def read_mesh_picture(data):
+    """PNG bytes of the uploaded picture (checked like a film picture, up to 10 MB). A see-through background is laid on
+    white first: ComfyUI's loader drops transparency and would show whatever colour hides under it."""
+    png, w, h = read_picture(data, "object", MESH_MAX_PICTURE_BYTES)
+    raw = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    if raw.ndim == 3 and raw.shape[2] == 4 and raw.shape[:2] == (h, w) and raw.dtype in (np.uint8, np.uint16):
+        a = raw.astype(np.float32) / np.iinfo(raw.dtype).max
+        flat = a[:, :, :3] * a[:, :, 3:] + (1.0 - a[:, :, 3:])
+        ok, out = cv2.imencode(".png", (flat * 255 + 0.5).astype(np.uint8))
+        if not ok:
+            raise JobError("The object picture could not be read.")
+        png = out.tobytes()
+    return png
+
+
+def load_mesh_workflow():
+    return json.loads(MESH_WORKFLOW.read_text())
+
+
+def mesh_graph(s, picture_name, source=None):
+    """The graph a mesh run submits: picture, seed and the detail setting filled in. The source graph is not modified."""
+    g = copy.deepcopy(source or load_mesh_workflow())
+    d = MESH_DETAILS[s["detail"]]
+    g[MESH_NODES["picture"]]["inputs"]["image"] = picture_name
+    for nid in MESH_NODES["samplers"]:
+        g[nid]["inputs"]["seed"] = s["seed"]
+    g[MESH_NODES["upsample"]]["inputs"]["target_resolution"] = d["resolution"]
+    g[MESH_NODES["decimate"]]["inputs"]["target_face_count"] = d["faces"]
+    check_links(g)
+    return g
+
+
 # ---------------------------------------------------------------- job folder (meta.json, texture_service helpers)
 
 KIND = "h3"
 VIDEO_NAME = "raw.mp4"
 IN_DIR, OUT_DIR = "comfy_in", "comfy_out"
 CHECK_FILE, SWAP_FILE, FACES_FILE = "check.mp4", "h3.mp4", "faces.mp4"
+MESH_FILE = "mesh.glb"                   # a mesh job's "swap" stage result
 FILES = {"check": CHECK_FILE, "swap": SWAP_FILE, "faces": FACES_FILE}
 DONE = {"check": "ready", "swap": "done", "faces": "done"}
 SWAPPED_INPUT = "swapped.mp4"            # h3.mp4 as Fix faces' loader sees it in comfy_in/
@@ -804,10 +928,78 @@ def is_film(meta):
     return meta.get("task") == "film"
 
 
-def refuse_film(meta):
-    """The swap's steps never run on a film job."""
+def is_mesh(meta):
+    return meta.get("task") == MESH_TASK
+
+
+def refuse_one_shot(meta):
+    """The swap's steps never run on a film or mesh job."""
     if is_film(meta):
         raise JobError("This is a film clip job: it has no mask check, swap or Fix faces.", 409)
+    if is_mesh(meta):
+        raise JobError("This is a 3D model job: it has no mask check, swap or Fix faces.", 409)
+
+
+def is_mesh_job(root, job):
+    """True ONLY for a job whose own meta.json records it as a mesh job. An unknown id is a 404; a meta that cannot be read
+    is not a mesh job. The web API lets nothing else be read or deleted without the country header."""
+    d = tsvc.job_dir(root, job)
+    try:
+        meta = tsvc.read_meta(d)
+        return meta.get("kind") == KIND and is_mesh(meta)
+    except Exception:
+        return False
+
+
+def is_other_engine_job(root, job):
+    """A job folder that is readably NOT an H3 job (no MiniMax H3 licence on it)."""
+    d = tsvc.job_dir(root, job)
+    try:
+        return tsvc.read_meta(d).get("kind") != KIND
+    except Exception:
+        return False
+
+
+def new_mesh_job(root, picture, detail=None, seed=None):
+    """Store the picture and freeze the settings; returns the job id. Nothing runs yet. Everything is checked before anything
+    is stored. No country is recorded: TRELLIS.2 has no country limit. The paid run uses the "swap" stage."""
+    s = normalize_mesh(detail, seed)
+    png = read_mesh_picture(picture)
+    job = uuid.uuid4().hex[:16]
+    d = Path(root) / job
+    d.mkdir(parents=True)
+    try:
+        (d / "picture.png").write_bytes(png)
+        tsvc.write_meta(d, {"job": job, "created": time.time(), "kind": KIND, "engine": MESH_ENGINE, "task": MESH_TASK,
+                            "request": s, "clips": 1, "check": {"state": "idle"},
+                            "swap": {"state": "idle", "attempts": 0}, "faces": dict(IDLE_FACES)})
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return job
+
+
+def start_mesh(root, job):
+    """Queue the paid mesh run. One press = one run: only a fresh job can be queued."""
+    d, meta = _h3_meta(root, job)
+    if not is_mesh(meta):
+        raise JobError("This is not a 3D model job.", 409)
+    if meta["swap"].get("state", "idle") != "idle":
+        raise JobError("This 3D model was already started.", 409)
+    tsvc.set_stage(d, "swap", state="queued", message=None, attempts=1, resume=False, started=time.time())
+
+
+def mesh_graph_for(root, job):
+    """The exact graph the mesh run submits (also saved as graph_swap.json), with the picture copied to comfy_in/."""
+    d, meta = _h3_meta(root, job)
+    if not is_mesh(meta):
+        raise JobError("This is not a 3D model job.", 409)
+    inp = d / IN_DIR
+    inp.mkdir(exist_ok=True)
+    shutil.copyfile(d / "picture.png", inp / "picture.png")
+    g = mesh_graph(meta["request"], "picture.png")
+    (d / "graph_swap.json").write_text(json.dumps(g, indent=1))
+    return g
 
 
 def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=None):
@@ -864,7 +1056,7 @@ def film_graph_for(root, job):
 def start_check(root, job):
     """Queue the mask check (cheap, SAM only). May run again any time the swap is not running."""
     d, meta = _h3_meta(root, job)
-    refuse_film(meta)
+    refuse_one_shot(meta)
     if meta["check"].get("state") in ACTIVE["check"]:
         raise JobError("The mask check is already running.", 409)
     if meta["swap"].get("state") in ACTIVE["swap"]:
@@ -877,7 +1069,7 @@ def start_swap(root, job, require_check=True):
     so the Context Loop continues from the last finished clip). Refused while running or once done (no double billing).
     Returns True when this is a resume."""
     d, meta = _h3_meta(root, job)
-    refuse_film(meta)
+    refuse_one_shot(meta)
     state = meta["swap"].get("state", "idle")
     if state in ACTIVE["swap"]:
         raise JobError("The swap is already running for this clip.", 409)
@@ -899,7 +1091,7 @@ def check_faces_start(root, job, mode=DEFAULT_FACE_STYLE):
     if not isinstance(mode, str) or mode not in FACE_STYLES:
         raise JobError("Mode must be photo (Match the photo) or mouth (Follow the mouth).")
     d, meta = _h3_meta(root, job)
-    refuse_film(meta)
+    refuse_one_shot(meta)
     if meta["swap"].get("state") != "done":
         raise JobError("Fix faces works on the finished swap. Wait for the swap to finish.", 409)
     faces = meta.get("faces") or dict(IDLE_FACES)
@@ -952,10 +1144,15 @@ def begin(root, job, stage):
     tsvc.set_stage(d, stage, state="running" if stage == "check" else "generating")
 
 
+def stage_file(meta, stage):
+    """The result's file name in the job folder."""
+    return MESH_FILE if is_mesh(meta) and stage == "swap" else FILES[stage]
+
+
 def finish(root, job, stage, produced):
     """Store the file ComfyUI made as check.mp4 / h3.mp4 / faces.mp4 in the job folder and mark the stage finished."""
-    d, _ = _h3_meta(root, job)
-    name = FILES[stage]
+    d, meta = _h3_meta(root, job)
+    name = stage_file(meta, stage)
     tmp = d / (name + ".tmp")
     shutil.copyfile(produced, tmp)
     tmp.replace(d / name)
@@ -975,6 +1172,8 @@ def _expire_stuck(d, meta, now):
         limit, message = STUCK_AFTER_SECONDS[stage], STUCK_MESSAGE[stage]
         if is_film(meta) and stage == "swap":
             limit, message = FILM_CAP_MINUTES * 60 + 300, FILM_STUCK_MESSAGE
+        if is_mesh(meta) and stage == "swap":
+            limit, message = MESH_CAP_MINUTES * 60 + 300, MESH_STUCK_MESSAGE
         if st.get("state") in active and now - (st.get("at") or meta["created"]) > limit:
             meta = tsvc.set_stage(d, stage, state="error", message=message)
     return meta
@@ -983,17 +1182,21 @@ def _expire_stuck(d, meta, now):
 def status(root, job, now=None):
     d, _ = _h3_meta(root, job)
     m = _expire_stuck(d, tsvc.read_meta(d), time.time() if now is None else now)
-    film = is_film(m)
-    return {"job": job, "kind": "film" if film else "swap", "engine": m.get("engine"),
-            "model": FILM_MODEL if film else job_model(m),
-            "model_label": FILM_MODEL_LABEL if film else model_label(job_model(m)), "check": m["check"], "swap": m["swap"],
+    if is_mesh(m):
+        kind, model, label = "mesh", MESH_MODEL, MESH_MODEL_LABEL
+    elif is_film(m):
+        kind, model, label = "film", FILM_MODEL, FILM_MODEL_LABEL
+    else:
+        kind, model, label = "swap", job_model(m), model_label(job_model(m))
+    return {"job": job, "kind": kind, "engine": m.get("engine"), "model": model, "model_label": label,
+            "check": m["check"], "swap": m["swap"],
             "faces": m.get("faces") or dict(IDLE_FACES), "request": m["request"],
             "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS}
 
 
 def result_path(root, job, stage):
     d, meta = _h3_meta(root, job)
-    name = FILES[stage]
+    name = stage_file(meta, stage)
     if (meta.get(stage) or {}).get("state") != DONE[stage] or not (d / name).exists():
         raise JobError(f"The {stage} result is not ready yet.", 409)
     return d / name
@@ -1077,10 +1280,10 @@ def output_files(entry, node_id, folders):
     return out
 
 
-def newest_mp4(folder, since=0.0):
-    """Fallback when a node does not report its file: the newest .mp4 under `folder` written after `since`."""
+def newest_mp4(folder, since=0.0, suffix=".mp4"):
+    """Fallback when a node does not report its file: the newest .mp4 (or `suffix`) under `folder` written after `since`."""
     folder = Path(folder)
-    cands = [p for p in folder.rglob("*.mp4") if p.stat().st_mtime >= since] if folder.is_dir() else []
+    cands = [p for p in folder.rglob("*" + suffix) if p.stat().st_mtime >= since] if folder.is_dir() else []
     return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
 
 

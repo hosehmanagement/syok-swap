@@ -20,8 +20,8 @@ from test_texture_service import SKIN, photo_bytes
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 pytest.importorskip("multipart")
-from fastapi.testclient import TestClient
 import h3_api
+from test_h3_api import RouterClient
 
 OK = {"X-Syok-Country": "MY"}
 B25 = "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors"
@@ -39,7 +39,7 @@ class Rig:
         app = h3_api.build_h3_app(self.root, self.check, self.swap, self.fetch, lambda: "ready",
                                   probe=lambda p: {"duration": 8.0, "has_audio": True}, spawn_faces=self.faces,
                                   faces_weights_state=lambda: "ready", **kw)
-        self.c = TestClient(app)
+        self.c = RouterClient(app)
 
     def check(self, job):
         self.calls["check"] += 1

@@ -1,0 +1,611 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "picture.png"
+  },
+  "_meta": {
+   "title": "Picture"
+  }
+ },
+ "2": {
+  "class_type": "LoadBackgroundRemovalModel",
+  "inputs": {
+   "bg_removal_name": "birefnet.safetensors"
+  },
+  "_meta": {
+   "title": "BiRefNet"
+  }
+ },
+ "3": {
+  "class_type": "RemoveBackground",
+  "inputs": {
+   "bg_removal_model": [
+    "2",
+    0
+   ],
+   "image": [
+    "1",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Cut out the object"
+  }
+ },
+ "4": {
+  "class_type": "ImageCropToMask",
+  "inputs": {
+   "images": [
+    "1",
+    0
+   ],
+   "masks": [
+    "3",
+    0
+   ],
+   "width": 1024,
+   "height": 1024,
+   "pad_factor": 1.0,
+   "grow_mask": 0,
+   "background": "#000000"
+  },
+  "_meta": {
+   "title": "Crop to the object"
+  }
+ },
+ "5": {
+  "class_type": "CLIPVisionLoader",
+  "inputs": {
+   "clip_name": "dino_v3_vit_l.safetensors"
+  },
+  "_meta": {
+   "title": "DINOv3"
+  }
+ },
+ "6": {
+  "class_type": "Trellis2Conditioning",
+  "inputs": {
+   "clip_vision_model": [
+    "5",
+    0
+   ],
+   "image": [
+    "4",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Conditioning"
+  }
+ },
+ "7": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "trellis_2_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "TRELLIS.2 model"
+  }
+ },
+ "8": {
+  "class_type": "CFGOverride",
+  "inputs": {
+   "model": [
+    "7",
+    0
+   ],
+   "cfg": 1.0,
+   "start_percent": 0.667,
+   "end_percent": 1.0
+  },
+  "_meta": {
+   "title": "Structure CFG window"
+  }
+ },
+ "9": {
+  "class_type": "RescaleCFG",
+  "inputs": {
+   "model": [
+    "8",
+    0
+   ],
+   "multiplier": 0.7
+  },
+  "_meta": {
+   "title": "Structure CFG rescale"
+  }
+ },
+ "10": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "9",
+    0
+   ],
+   "shift": 5.0
+  },
+  "_meta": {
+   "title": "Structure shift"
+  }
+ },
+ "11": {
+  "class_type": "CFGOverride",
+  "inputs": {
+   "model": [
+    "7",
+    0
+   ],
+   "cfg": 1.0,
+   "start_percent": 0.769,
+   "end_percent": 1.0
+  },
+  "_meta": {
+   "title": "Shape CFG window"
+  }
+ },
+ "12": {
+  "class_type": "RescaleCFG",
+  "inputs": {
+   "model": [
+    "11",
+    0
+   ],
+   "multiplier": 0.5
+  },
+  "_meta": {
+   "title": "Shape CFG rescale"
+  }
+ },
+ "13": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "trellis_2_shape_vae_bf16.safetensors"
+  },
+  "_meta": {
+   "title": "Shape VAE"
+  }
+ },
+ "14": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "trellis_2_texture_vae_bf16.safetensors"
+  },
+  "_meta": {
+   "title": "Texture VAE"
+  }
+ },
+ "15": {
+  "class_type": "EmptyTrellis2LatentStructure",
+  "inputs": {
+   "batch_size": 1
+  },
+  "_meta": {
+   "title": "Empty structure"
+  }
+ },
+ "16": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "10",
+    0
+   ],
+   "seed": 0,
+   "steps": 12,
+   "cfg": 7.5,
+   "sampler_name": "euler",
+   "scheduler": "normal",
+   "positive": [
+    "6",
+    0
+   ],
+   "negative": [
+    "6",
+    1
+   ],
+   "latent_image": [
+    "15",
+    0
+   ],
+   "denoise": 1.0
+  },
+  "_meta": {
+   "title": "Sample structure"
+  }
+ },
+ "17": {
+  "class_type": "VaeDecodeStructureTrellis2",
+  "inputs": {
+   "samples": [
+    "16",
+    0
+   ],
+   "vae": [
+    "13",
+    0
+   ],
+   "resolution": "32"
+  },
+  "_meta": {
+   "title": "Decode structure"
+  }
+ },
+ "18": {
+  "class_type": "Trellis2ShapeStage",
+  "inputs": {
+   "positive": [
+    "6",
+    0
+   ],
+   "negative": [
+    "6",
+    1
+   ],
+   "voxel": [
+    "17",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Shape stage"
+  }
+ },
+ "19": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "12",
+    0
+   ],
+   "seed": 0,
+   "steps": 20,
+   "cfg": 7.5,
+   "sampler_name": "euler",
+   "scheduler": "normal",
+   "positive": [
+    "18",
+    0
+   ],
+   "negative": [
+    "18",
+    1
+   ],
+   "latent_image": [
+    "18",
+    2
+   ],
+   "denoise": 1.0
+  },
+  "_meta": {
+   "title": "Sample shape"
+  }
+ },
+ "20": {
+  "class_type": "Trellis2UpsampleStage",
+  "inputs": {
+   "positive": [
+    "18",
+    0
+   ],
+   "negative": [
+    "18",
+    1
+   ],
+   "shape_latent": [
+    "19",
+    0
+   ],
+   "vae": [
+    "13",
+    0
+   ],
+   "target_resolution": 1024
+  },
+  "_meta": {
+   "title": "Upsample shape"
+  }
+ },
+ "21": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "12",
+    0
+   ],
+   "seed": 0,
+   "steps": 12,
+   "cfg": 7.5,
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "positive": [
+    "20",
+    0
+   ],
+   "negative": [
+    "20",
+    1
+   ],
+   "latent_image": [
+    "20",
+    2
+   ],
+   "denoise": 1.0
+  },
+  "_meta": {
+   "title": "Sample fine shape"
+  }
+ },
+ "22": {
+  "class_type": "Trellis2TextureStage",
+  "inputs": {
+   "positive": [
+    "20",
+    0
+   ],
+   "negative": [
+    "20",
+    1
+   ],
+   "shape_latent": [
+    "21",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Texture stage"
+  }
+ },
+ "23": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "7",
+    0
+   ],
+   "seed": 0,
+   "steps": 12,
+   "cfg": 1.0,
+   "sampler_name": "euler",
+   "scheduler": "normal",
+   "positive": [
+    "22",
+    0
+   ],
+   "negative": [
+    "22",
+    1
+   ],
+   "latent_image": [
+    "22",
+    2
+   ],
+   "denoise": 1.0
+  },
+  "_meta": {
+   "title": "Sample texture"
+  }
+ },
+ "24": {
+  "class_type": "VaeDecodeShapeTrellis",
+  "inputs": {
+   "samples": [
+    "21",
+    0
+   ],
+   "vae": [
+    "13",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Decode shape"
+  }
+ },
+ "25": {
+  "class_type": "VaeDecodeTextureTrellis",
+  "inputs": {
+   "samples": [
+    "23",
+    0
+   ],
+   "vae": [
+    "14",
+    0
+   ],
+   "shape_subdivides": [
+    "24",
+    1
+   ]
+  },
+  "_meta": {
+   "title": "Decode colours"
+  }
+ },
+ "26": {
+  "class_type": "RemeshMesh",
+  "inputs": {
+   "mesh": [
+    "24",
+    0
+   ],
+   "resolution": 768,
+   "sign_mode": "udf",
+   "band": 1.0,
+   "project_back": 0.0,
+   "fix_poles": false,
+   "smooth_iters": 20,
+   "drop_small_components": 0.01,
+   "precluster_max_verts": 20000000,
+   "sign_mode.qef": false,
+   "sign_mode.drop_inverted_components": false,
+   "sign_mode.drop_enclosed_components": false
+  },
+  "_meta": {
+   "title": "Remesh"
+  }
+ },
+ "27": {
+  "class_type": "DecimateMesh",
+  "inputs": {
+   "mesh": [
+    "26",
+    0
+   ],
+   "target_face_count": 100000,
+   "placement_mode": "midpoint"
+  },
+  "_meta": {
+   "title": "Reduce triangles"
+  }
+ },
+ "28": {
+  "class_type": "MeshSmoothNormals",
+  "inputs": {
+   "mesh": [
+    "27",
+    0
+   ],
+   "crease_angle": 180.0
+  },
+  "_meta": {
+   "title": "Smooth normals"
+  }
+ },
+ "29": {
+  "class_type": "UnwrapMesh",
+  "inputs": {
+   "mesh": [
+    "28",
+    0
+   ],
+   "segmenter": "pec",
+   "resolution": 2048,
+   "padding": 1,
+   "weld_distance": 0.0002
+  },
+  "_meta": {
+   "title": "UV unwrap"
+  }
+ },
+ "30": {
+  "class_type": "BakeTextureFromVoxel",
+  "inputs": {
+   "mesh": [
+    "29",
+    0
+   ],
+   "voxel_colors": [
+    "25",
+    0
+   ],
+   "texture_size": 2048,
+   "reference_mesh": [
+    "24",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Bake colour, metallic, roughness"
+  }
+ },
+ "31": {
+  "class_type": "BakeNormalMapFromMesh",
+  "inputs": {
+   "low_poly": [
+    "29",
+    0
+   ],
+   "high_poly": [
+    "26",
+    0
+   ],
+   "resolution": 2048,
+   "cage_distance": 0.05,
+   "ignore_backfaces": true
+  },
+  "_meta": {
+   "title": "Bake normal map"
+  }
+ },
+ "32": {
+  "class_type": "BakeAmbientOcclusion",
+  "inputs": {
+   "low_poly": [
+    "29",
+    0
+   ],
+   "high_poly": [
+    "26",
+    0
+   ],
+   "resolution": 1024,
+   "samples": 64,
+   "max_distance": 0.71,
+   "strength": 1.0,
+   "bias": 0.01
+  },
+  "_meta": {
+   "title": "Bake ambient occlusion"
+  }
+ },
+ "33": {
+  "class_type": "ApplyTextureToMesh",
+  "inputs": {
+   "mesh": [
+    "29",
+    0
+   ],
+   "base_color": [
+    "30",
+    0
+   ],
+   "metallic": [
+    "30",
+    1
+   ],
+   "roughness": [
+    "30",
+    2
+   ],
+   "occlusion": [
+    "32",
+    0
+   ],
+   "normal_map": [
+    "31",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Put the textures on"
+  }
+ },
+ "34": {
+  "class_type": "MeshSmoothNormals",
+  "inputs": {
+   "mesh": [
+    "33",
+    0
+   ],
+   "crease_angle": 180.0
+  },
+  "_meta": {
+   "title": "Smooth normals again"
+  }
+ },
+ "35": {
+  "class_type": "SaveGLB",
+  "inputs": {
+   "mesh": [
+    "34",
+    0
+   ],
+   "filename_prefix": "3d/syok-mesh"
+  },
+  "_meta": {
+   "title": "Save GLB"
+  }
+ }
+}
