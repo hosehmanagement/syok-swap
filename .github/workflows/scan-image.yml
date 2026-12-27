@@ -3,7 +3,7 @@ name: 3D scan image builds
 # model weights), so a build that cannot work fails here and not in the middle of a deploy of the whole app.
 on:
   pull_request:
-    paths: [h3_app.py, requirements-scan.txt, scan_gpu.py, .github/workflows/scan-image.yml]
+    paths: [h3_app.py, requirements-scan.txt, scan_gpu.py, '.github/**']
   workflow_dispatch:
 permissions:
   contents: read
