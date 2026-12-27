@@ -1,0 +1,62 @@
+name: test the Syok 3D engine on my Modal
+# 3D Studio's own photo-to-3D engine (github.com/syok-labs/syok-3d-studio, folder engine/), a separate Modal app "syok-3d-engine".
+# It is here only because this private repository already holds the two Modal secrets. Nothing of Syok Swap is used, changed or deployed.
+# Starts by hand only. Everything before the last step is free of graphics-card time; the last step makes ONE model.
+on:
+  workflow_dispatch:
+    inputs:
+      paid_test:
+        description: "Make one test model at the end (PAID by your Modal account, at most about US$0.71; expected US$0.05 to 0.15)"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency: test-3d-engine
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      SYOK_3D_MAX_SECONDS: "600"   # the run stops itself here; the US$0.71 counts this, the start of the machine and its switch-off
+    defaults:
+      run:
+        shell: bash                # with pipefail: a failing modal command fails the step even through tee
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: syok-labs/syok-3d-studio
+          ref: 7bc14fdd4a7d1db4eefe9960738440e1b552bf95
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install modal==1.7.1 numpy==2.5.5 scipy==1.18.1 pillow==13.0.0
+      - name: The test picture (Microsoft's own TRELLIS.2 example, MIT; checked by sha256)
+        run: |
+          mkdir -p out
+          curl -fsSL -o out/picture.webp https://raw.githubusercontent.com/microsoft/TRELLIS.2/75fbf0183001ed9876c8dbb35de6b68552ee08bd/assets/example_image/2bb0932314bae71eec94d0d01a20d3f761ade9664e013b9a9a43c00a2f44163a.webp
+          echo "c4e26e3e2f3de96cf396c64f1cef39ac82c13f231e2567fe0fe902dc103bf949  out/picture.webp" | sha256sum -c
+      - name: Free - build and deploy the engine (stops if a node pack does not load or the licence guard finds something)
+        run: modal deploy app.py 2>&1 | tee out/deploy.log
+      - name: Free of GPU - copy the model files (about 14 GB, size and sha256 checked; files already there are kept)
+        run: modal run app.py::fetch --sets photo 2>&1 | tee out/fetch.log
+      - name: Free - the engine answers, and its web address refuses a call without the proxy token
+        run: |
+          modal run app.py::health 2>&1 | tee out/health.log
+          grep -q '"photo": "ready"' out/health.log
+          URL=$(grep -o 'https://[A-Za-z0-9.-]*syok-3d-engine-web[A-Za-z0-9.-]*\.modal\.run' out/deploy.log | head -1)
+          test -n "$URL"
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/health")
+          echo "GET /health without a proxy token: HTTP $CODE (401 = up and locked)" | tee -a out/health.log
+          test "$CODE" = "401"
+      - name: PAID - make one model from the test picture
+        if: ${{ inputs.paid_test }}
+        run: modal run app.py::make --photo out/picture.webp --out out/model.glb --tries 4 --detail standard --seed 7 2>&1 | tee out/paid-test.log
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: syok-3d-engine-test
+          path: engine/out
+          if-no-files-found: ignore
