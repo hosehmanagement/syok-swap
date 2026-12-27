@@ -33,6 +33,9 @@ for name, call in steps:
         print("RUN apt-get update && apt-get install -y curl ca-certificates && curl -LsSf https://astral.sh/uv/install.sh | sh "
               f"&& /root/.local/bin/uv venv --seed --python {value(kw['add_python'])} /venv")
         print("ENV PATH=/venv/bin:$PATH")
+        print("COPY .github/like_modal_python.py /tmp/like_modal_python.py")
+        print("RUN python /tmp/like_modal_python.py && python -c \"import sysconfig; "
+              "assert sysconfig.get_config_var('LDCXXSHARED').startswith('clang++')\"")
     elif name == "apt_install":
         print("RUN apt-get update && apt-get install -y " + " ".join(value(a) for a in call.args))
     elif name == "run_commands":
