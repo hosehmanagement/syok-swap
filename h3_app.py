@@ -168,7 +168,9 @@ scan_image = (
     .add_local_file(HERE / "requirements-scan.txt", "/opt/syok/requirements-scan.txt", copy=True)
     .run_commands("python -m pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cu124 "
                   "-r /opt/syok/requirements-scan.txt")
-    .env({"CUDA_HOME": "/usr/local/cuda", "FORCE_CUDA": "1", "TORCH_CUDA_ARCH_LIST": "8.0;8.6;8.9;9.0"})
+    # CC to LDCXXSHARED: Modal's Python was built with clang and would call clang++, which is not in this image
+    .env({"CUDA_HOME": "/usr/local/cuda", "FORCE_CUDA": "1", "TORCH_CUDA_ARCH_LIST": "8.0;8.6;8.9;9.0",
+          "CC": "gcc", "CXX": "g++", "LDSHARED": "gcc -shared", "LDCXXSHARED": "g++ -shared"})
     .run_commands(f"python -m pip install --no-deps --no-build-isolation "
                   f"git+https://github.com/nerfstudio-project/gsplat.git@{GSPLAT_REF} "
                   f"git+https://github.com/facebookresearch/map-anything.git@{MAPANYTHING_REF}")
