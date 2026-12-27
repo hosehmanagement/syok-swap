@@ -164,7 +164,7 @@ image = (
 # --no-deps: MapAnything's own dependency list is not used (it would bring GPL packages the scan never imports).
 scan_image = (
     modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.12")
-    .apt_install("git", "build-essential", "libgl1", "libglib2.0-0")
+    .apt_install("git", "build-essential", "clang", "libgl1", "libglib2.0-0")
     .add_local_file(HERE / "requirements-scan.txt", "/opt/syok/requirements-scan.txt", copy=True)
     .run_commands("python -m pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cu124 "
                   "-r /opt/syok/requirements-scan.txt")
