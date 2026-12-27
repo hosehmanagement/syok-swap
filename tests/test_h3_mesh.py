@@ -499,7 +499,12 @@ def test_redo_runs_only_nodes_26_to_35_from_the_kept_shape_and_keeps_the_first_r
 
 def test_the_image_has_the_keep_nodes_and_the_redo_uses_no_graphics_card():
     app = (ROOT / "h3_app.py").read_text()
-    assert '.add_local_dir(HERE / "comfy_nodes" / "syok_keep", f"{COMFY}/custom_nodes/syok_keep")' in app
+    # in the ComfyUI image that mesh_job and redo_mesh_job run in, before its import check; not in another image
+    add = '.add_local_dir(HERE / "comfy_nodes" / "syok_keep", f"{COMFY}/custom_nodes/syok_keep", copy=True)'
+    comfy_image = app[app.index("\nimage = ("):app.index("\nscan_image = (")]
+    assert app.count("custom_nodes/syok_keep") == 1 and comfy_image.index(add) < comfy_image.index("--quick-test-for-ci")
+    for name in ("mesh_job", "redo_mesh_job"):
+        assert "image=image," in app[:app.index(f"def {name}(")].rsplit("@app.function(", 1)[1]
     head = app[:app.index("def redo_mesh_job(")].rsplit("@app.function", 1)[1]
     assert "gpu" not in head
     body = app[app.index("def redo_mesh_job("):app.index("def redo_mesh(job")]

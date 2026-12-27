@@ -145,6 +145,8 @@ image = (
     .run_commands(*[_pack_cmd(*p) for p in PACKS])
     .pip_install("huggingface_hub[hf_transfer]")
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+    # the 3D job's keep/load nodes: copied in before the check below, so that check covers them too
+    .add_local_dir(HERE / "comfy_nodes" / "syok_keep", f"{COMFY}/custom_nodes/syok_keep", copy=True)
     # Fail the cheap CPU build, not a paid GPU run, when a pack does not import (ComfyUI only logs "IMPORT FAILED").
     .run_commands(f"cd {COMFY} && python main.py --cpu --quick-test-for-ci > /tmp/qt.log 2>&1; cat /tmp/qt.log | tail -40; "
                   "! grep -q 'IMPORT FAILED' /tmp/qt.log")
@@ -196,7 +198,6 @@ light = (
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
     .add_local_dir(HERE / "workflows" / "openjutsu", "/opt/syok/workflows/openjutsu")
-    .add_local_dir(HERE / "comfy_nodes" / "syok_keep", f"{COMFY}/custom_nodes/syok_keep")   # the 3D job's keep/load nodes
     .add_local_file(HERE / "licenses" / "DINOv3-LICENSE.md", "/opt/syok/licenses/DINOv3-LICENSE.md")   # fetch_mesh_models
 )
 
