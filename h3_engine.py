@@ -49,6 +49,7 @@ import json
 import math
 import re
 import shutil
+import struct
 import subprocess
 import time
 import uuid
@@ -774,15 +775,20 @@ MESH_ENGINE = "trellis.2"
 MESH_MODEL = "trellis2"                         # what GET /status reports as a mesh job's model
 MESH_MODEL_LABEL = "TRELLIS.2"
 # resolution: Trellis2UpsampleStage.target_resolution (the node's own range is 1024 to 2048; the template uses 1536).
-# faces: DecimateMesh.target_face_count (the node's default is 200,000; the template uses 700,000). Textures stay 2048 px for
-# both: with 4096 px textures the .glb could pass the 50 MB that Open World's import accepts (not measured).
-MESH_DETAILS = {"standard": {"resolution": 1024, "faces": 100_000}, "high": {"resolution": 1536, "faces": 300_000}}
+# remesh: RemeshMesh.resolution. faces: DecimateMesh.target_face_count (the template uses 700,000). Why these (the first real run,
+# remesh 768 and 100,000 faces, came out crumpled): a decoded shape has many tiny holes, RemeshMesh turns each into a tunnel,
+# DecimateMesh cannot remove tunnels, and a target under what they need makes it take any collapse at all. A coarser remesh
+# closes the small holes and a higher target leaves room for the rest. Chosen on made-up shapes on a CPU
+# (workflows/mesh/README.md), not yet on a real run. Textures stay 2048 px: the .glb must stay under Open World's 50 MB.
+MESH_DETAILS = {"standard": {"resolution": 1024, "remesh": 512, "faces": 400_000},
+                "high": {"resolution": 1536, "remesh": 640, "faces": 500_000}}
 MESH_DEFAULT_DETAIL = "standard"
 MESH_TEXTURE_SIZE = 2048
 MESH_MAX_PICTURE_BYTES = 10 * 1024 * 1024
 # Node ids in workflows/mesh/mesh.api.json.
 MESH_NODES = {"picture": "1", "bgModel": "2", "crop": "4", "dino": "5", "unet": "7", "shapeVae": "13", "textureVae": "14",
-              "samplers": ["16", "19", "21", "23"], "upsample": "20", "decimate": "27", "save": "35"}
+              "samplers": ["16", "19", "21", "23"], "upsample": "20", "shape": "24", "colours": "25", "keep": "36",
+              "remesh": "26", "decimate": "27", "save": "35"}
 MESH_CAP_MINUTES = 45                           # h3_app.MESH_MINUTES default: the hard cap on the paid run
 MESH_STUCK_MESSAGE = ("The 3D model stopped without finishing (Modal's time limit, a restart, or no credit left). Press "
                       "again to make a new one.")
@@ -847,6 +853,7 @@ def mesh_graph(s, picture_name, source=None):
     for nid in MESH_NODES["samplers"]:
         g[nid]["inputs"]["seed"] = s["seed"]
     g[MESH_NODES["upsample"]]["inputs"]["target_resolution"] = d["resolution"]
+    g[MESH_NODES["remesh"]]["inputs"]["resolution"] = d["remesh"]
     g[MESH_NODES["decimate"]]["inputs"]["target_face_count"] = d["faces"]
     check_links(g)
     return g
@@ -909,6 +916,121 @@ def scan_weights_state(models_dir, now=None, stale=None):
         return "ready"
     stale = FETCH_STALE_SECONDS if stale is None else stale
     return "downloading" if fetch_running(models_dir, now, stale, SCAN_FETCH_FLAG) else "missing"
+
+
+# ---------------------------------------------------------------- mesh quality, and redoing the reduction on a CPU
+
+MESH_KEEP_FILE = "pre_reduction.pt"          # comfy_out/keep/ (comfy_nodes/syok_keep): shape and colours before the reduction
+MESH_MAX_TRIANGLES, MESH_MAX_BYTES = 1_000_000, 50 * 1024 * 1024        # what Open World's import accepts
+MESH_LONG_EDGE = 0.05                        # of the object's largest side
+MESH_CRUMPLED_LONG_SHARE = 0.25               # crumpled first real run: 0.83; smooth made-up results at 44,000+: under 0.02
+MESH_CRUMPLED_FOLD_SHARE = 0.30               # crumpled first real run: 0.43; smooth made-up results: under 0.12
+
+
+def _glb_geometry(data):
+    """(vertices, faces) of the first primitive of a .glb as SaveGLB writes it."""
+    if data[:4] != b"glTF":
+        raise ValueError("not a .glb")
+    n = struct.unpack("<I", data[12:16])[0]
+    j, blob = json.loads(data[20:20 + n]), memoryview(data)[28 + n:]
+    types = {5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
+
+    def read(i):
+        a = j["accessors"][i]
+        v = j["bufferViews"][a["bufferView"]]
+        width = {"SCALAR": 1, "VEC3": 3}[a["type"]]
+        offset = v.get("byteOffset", 0) + a.get("byteOffset", 0)
+        return np.frombuffer(blob, types[a["componentType"]], a["count"] * width, offset).reshape(-1, width)
+
+    p = j["meshes"][0]["primitives"][0]
+    return read(p["attributes"]["POSITION"]).astype(np.float64), read(p["indices"]).reshape(-1, 3).astype(np.int64)
+
+
+def mesh_quality(path, triangles_before=None):
+    """What can be measured on the finished .glb without the true surface. `long_edge_area_share`: the part of the surface in
+    triangles with an edge longer than 5% of the object. `fold_share`: the part of the shared edges whose two faces differ by
+    more than 60 degrees. A smooth result has both near 0. `crumpled`: many folds, or, at 100,000 triangles or more (a mesh
+    with few triangles has long edges anyway), much of the surface in long triangles."""
+    data = Path(path).read_bytes()
+    v, f = _glb_geometry(data)
+    _, first, inv = np.unique(np.round(v, 5), axis=0, return_index=True, return_inverse=True)   # weld the UV seams
+    v, f = v[first], inv.reshape(-1)[f]
+    size = float((v.max(0) - v.min(0)).max()) or 1.0
+    t = v[f]
+    normal = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    double_area = np.linalg.norm(normal, axis=1)
+    longest = np.linalg.norm(t - t[:, [1, 2, 0]], axis=2).max(1) / size
+    share = float(double_area[longest > MESH_LONG_EDGE].sum() / max(double_area.sum(), 1e-30))
+    normal /= np.maximum(double_area, 1e-30)[:, None]
+    edges = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    key = edges[:, 0] * len(v) + edges[:, 1]
+    order = np.argsort(key, kind="stable")
+    key, owner = key[order], np.tile(np.arange(len(f)), 3)[order]
+    _, start, count = np.unique(key, return_index=True, return_counts=True)
+    two = start[count == 2]
+    folds = (normal[owner[two]] * normal[owner[two + 1]]).sum(1) < 0.5 if len(two) else np.zeros(1, bool)
+    fold = float(folds.mean())
+    q = {"triangles": int(len(f)), "longest_edge": round(float(longest.max()), 4), "long_edge_area_share": round(share, 4),
+         "fold_share": round(fold, 4), "edges_over_two_faces": int((count > 2).sum()), "bytes": len(data),
+         "crumpled": bool(fold > MESH_CRUMPLED_FOLD_SHARE or (share > MESH_CRUMPLED_LONG_SHARE and len(f) >= 100_000)),
+         "within_limits": bool(len(f) <= MESH_MAX_TRIANGLES and len(data) <= MESH_MAX_BYTES)}
+    if triangles_before is not None:
+        q["triangles_before"] = int(triangles_before)
+    return q
+
+
+def record_mesh_quality(root, job):
+    """Measure the job's finished .glb and record it as meta["quality"]. A failed measurement never fails a paid run."""
+    d, meta = _h3_meta(root, job)
+    try:
+        try:
+            before = json.loads((d / OUT_DIR / "keep" / "pre_reduction.json").read_text())["triangles"]
+        except (OSError, ValueError, KeyError):
+            before = None
+        meta["quality"] = mesh_quality(d / MESH_FILE, before)
+    except Exception:
+        meta["quality"] = {"error": "not measured"}
+    tsvc.write_meta(d, meta)
+    return meta["quality"]
+
+
+def mesh_redo_graph(root, job, faces=0, remesh=0):
+    """Nodes 26 to 35 again from the kept shape and colours, for ComfyUI on a CPU. 0 = the value of the job's detail. Nodes 1
+    to 25 (the models) need a graphics card and are not in this graph. The result replaces nothing until `finish` is called."""
+    d, meta = _h3_meta(root, job)
+    if not is_mesh(meta):
+        raise JobError("This is not a 3D model job.", 409)
+    if meta["swap"].get("state") in ACTIVE["swap"]:
+        raise JobError("This 3D model is still being made.", 409)
+    kept = d / OUT_DIR / "keep" / MESH_KEEP_FILE
+    if not kept.is_file():
+        raise JobError("This job has no shape kept from before the reduction.", 409)
+    faces, remesh = int(faces), int(remesh)
+    if not (faces == 0 or 1000 <= faces <= MESH_MAX_TRIANGLES) or not (remesh == 0 or 128 <= remesh <= 1024):
+        raise JobError("Triangles must be 1,000 to 1,000,000 and the remesh resolution 128 to 1024.")
+    g = mesh_graph(meta["request"], "picture.png")
+    if faces:
+        g[MESH_NODES["decimate"]]["inputs"]["target_face_count"] = faces
+    if remesh:
+        g[MESH_NODES["remesh"]]["inputs"]["resolution"] = remesh
+    for nid in [n for n in g if int(n) < int(MESH_NODES["remesh"])]:
+        del g[nid]
+    g[MESH_NODES["keep"]] = {"class_type": "SyokLoadMesh", "inputs": {"file": MESH_KEEP_FILE},
+                             "_meta": {"title": "The kept shape and colours"}}
+    check_links(g)
+    (d / IN_DIR).mkdir(exist_ok=True)
+    shutil.copyfile(kept, d / IN_DIR / MESH_KEEP_FILE)
+    return g
+
+
+def finish_mesh_redo(root, job, produced):
+    """Put a redone .glb in place of the job's result (the first one stays as mesh.first.glb) and measure it."""
+    d, _ = _h3_meta(root, job)
+    if (d / MESH_FILE).is_file() and not (d / "mesh.first.glb").exists():
+        shutil.copyfile(d / MESH_FILE, d / "mesh.first.glb")
+    finish(root, job, "swap", produced)
+    tsvc.set_stage(d, "swap", message=None)
+    return record_mesh_quality(root, job)
 
 
 # ---------------------------------------------------------------- job folder (meta.json, texture_service helpers)
@@ -1347,7 +1469,8 @@ def status(root, job, now=None):
     return {**extra, "job": job, "kind": kind, "engine": m.get("engine"), "model": model, "model_label": label,
             "check": m["check"], "swap": m["swap"],
             "faces": m.get("faces") or dict(IDLE_FACES), "request": m["request"],
-            "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS}
+            "clips": m.get("clips"), "expires_at": m["created"] + tsvc.JOB_TTL_SECONDS,
+            **({"quality": m.get("quality")} if kind == "mesh" else {})}
 
 
 def result_path(root, job, stage):

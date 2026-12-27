@@ -87,10 +87,10 @@ CLASSES = {
     "EmptyTrellis2LatentStructure", "KSampler", "VaeDecodeStructureTrellis2", "Trellis2ShapeStage",
     "Trellis2UpsampleStage", "Trellis2TextureStage", "VaeDecodeShapeTrellis", "VaeDecodeTextureTrellis", "RemeshMesh",
     "DecimateMesh", "MeshSmoothNormals", "UnwrapMesh", "BakeTextureFromVoxel", "BakeNormalMapFromMesh",
-    "BakeAmbientOcclusion", "ApplyTextureToMesh", "SaveGLB"}
+    "BakeAmbientOcclusion", "ApplyTextureToMesh", "SaveGLB", "SyokKeepMesh"}
 
 
-def test_the_bundled_graph_is_core_trellis2_from_picture_to_one_textured_glb():
+def test_the_bundled_graph_is_core_trellis2_and_the_keep_node_from_picture_to_one_textured_glb():
     g = h3.load_mesh_workflow()
     h3.check_links(g)
     assert {n["class_type"] for n in g.values()} == CLASSES
@@ -103,8 +103,8 @@ def test_the_bundled_graph_is_core_trellis2_from_picture_to_one_textured_glb():
     assert g[h3.MESH_NODES["crop"]]["inputs"]["pad_factor"] == 1.0
 
 
-@pytest.mark.parametrize("detail,resolution,faces", [("standard", 1024, 100_000), ("high", 1536, 300_000)])
-def test_the_graph_is_filled_with_the_picture_seed_and_detail(detail, resolution, faces):
+@pytest.mark.parametrize("detail,resolution,remesh,faces", [("standard", 1024, 512, 400_000), ("high", 1536, 640, 500_000)])
+def test_the_graph_is_filled_with_the_picture_seed_and_detail(detail, resolution, remesh, faces):
     src = h3.load_mesh_workflow()
     before = json.dumps(src)
     g = h3.mesh_graph({"detail": detail, "seed": 11}, "p.png", source=src)
@@ -113,8 +113,9 @@ def test_the_graph_is_filled_with_the_picture_seed_and_detail(detail, resolution
     assert [g[n]["inputs"]["seed"] for n in h3.MESH_NODES["samplers"]] == [11] * 4
     assert g[h3.MESH_NODES["upsample"]]["inputs"]["target_resolution"] == resolution
     assert g[h3.MESH_NODES["decimate"]]["inputs"]["target_face_count"] == faces
+    assert g[h3.MESH_NODES["remesh"]]["inputs"]["resolution"] == remesh
     changed = {(n, k) for n in g for k in g[n]["inputs"] if g[n]["inputs"][k] != src[n]["inputs"][k]}
-    assert changed <= {("1", "image"), ("20", "target_resolution"), ("27", "target_face_count"),
+    assert changed <= {("1", "image"), ("20", "target_resolution"), ("27", "target_face_count"), ("26", "resolution"),
                        ("16", "seed"), ("19", "seed"), ("21", "seed"), ("23", "seed")}
 
 
@@ -222,8 +223,8 @@ def test_a_mesh_job_is_started_read_fetched_and_deleted_from_any_country_or_none
     body = up.json()
     assert set(body) == {"job", "state", "estimate"} and body["state"] == "queued"
     est = body["estimate"]
-    assert (est["detail"], est["resolution"], est["faces"], est["texture_size"]) == ("standard", 1024, 100_000, 2048)
-    assert est["swap_minutes"] is None and "Not measured yet" in est["basis"]
+    assert (est["detail"], est["resolution"], est["faces"], est["texture_size"]) == ("standard", 1024, 400_000, 2048)
+    assert est["swap_minutes"] is None and "426 seconds" in est["basis"] and "US$0.32" in est["basis"]
     assert r.calls["mesh"] == 1 and sum(r.calls.values()) == 1
     job = body["job"]
     st = r.c.get(f"/status/{job}", headers=headers).json()
@@ -242,7 +243,7 @@ def test_a_mesh_job_is_started_read_fetched_and_deleted_from_any_country_or_none
 def test_high_detail_and_a_seed(tmp_path):
     r = Rig(tmp_path)
     body = r.post(detail="high", seed="42").json()
-    assert body["estimate"]["faces"] == 300_000 and body["estimate"]["resolution"] == 1536
+    assert body["estimate"]["faces"] == 500_000 and body["estimate"]["resolution"] == 1536
     assert svc.read_meta(r.root / body["job"])["request"] == {"detail": "high", "seed": 42}
 
 
@@ -394,7 +395,9 @@ def test_the_modal_app_wires_the_mesh_job_and_its_download():
     assert "eng.mesh_weights_state(MODELS)" in web
     job = app[app.index("def mesh_job("):app.index("def fetch_models(")]
     assert "eng.mesh_graph_for(JOBS, job)" in job and 'eng.finish(JOBS, job, "swap", produced)' in job
-    assert '"--disable-all-custom-nodes", "--disable-metadata"' in job and 'suffix=".glb"' in job
+    assert "extra_args=MESH_COMFY_ARGS" in job and 'suffix=".glb"' in job
+    assert '("--disable-all-custom-nodes", "--disable-metadata", "--whitelist-custom-nodes", "syok_keep")' in app
+    assert "eng.record_mesh_quality(JOBS, job)" in job
     head = app[:app.index("def mesh_job(")].rsplit("@app.function", 1)[1]
     assert "gpu=GPU_SWAP" in head and "scaledown_window=GPU_IDLE_SECONDS" in head and "max_containers=1" in head
     fetch = app[app.index("def fetch_mesh_models("):app.index("def model_sizes(")]
@@ -404,3 +407,100 @@ def test_the_modal_app_wires_the_mesh_job_and_its_download():
     assert '"/opt/syok/licenses/DINOv3-LICENSE.md"' in app
     entry = app[app.index("def fetch(sources"):app.index("def sizes(")]
     assert "mesh: bool = True" in entry and "fetch_mesh_models.remote()" in entry
+
+
+# ---------------------------------------------------------------- the finished mesh is measured; the reduction can be redone
+
+def glb(v, f):
+    """A minimal .glb with positions and indices, as mesh_quality reads it."""
+    v, f = np.asarray(v, "<f4"), np.asarray(f, "<u4")
+    blob = v.tobytes() + f.tobytes()
+    j = {"asset": {"version": "2.0"}, "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+         "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": v.nbytes},
+                         {"buffer": 0, "byteOffset": v.nbytes, "byteLength": f.nbytes}],
+         "accessors": [{"bufferView": 0, "componentType": 5126, "count": len(v), "type": "VEC3"},
+                       {"bufferView": 1, "componentType": 5125, "count": f.size, "type": "SCALAR"}]}
+    text = json.dumps(j).encode()
+    text += b" " * (-len(text) % 4)
+    return (b"glTF" + struct.pack("<II", 2, 28 + len(text) + len(blob)) + struct.pack("<I4s", len(text), b"JSON") + text
+            + struct.pack("<I4s", len(blob), b"BIN\0") + blob)
+
+
+def sheet(n=50, bump=0.0):
+    """A flat square of 2 n^2 triangles; `bump` lifts every other vertex up, which crumples it."""
+    y, x = np.mgrid[0:n + 1, 0:n + 1]
+    z = bump * ((x + y) % 2) + bump * np.random.default_rng(0).random(x.shape)
+    v = np.stack([x / n, y / n, z], -1).reshape(-1, 3)
+    a = (y[:-1, :-1] * (n + 1) + x[:-1, :-1]).ravel()
+    f = np.concatenate([np.stack([a, a + 1, a + n + 2], 1), np.stack([a, a + n + 2, a + n + 1], 1)])
+    return v, f
+
+
+def test_a_smooth_mesh_and_a_crumpled_one_are_told_apart(tmp_path):
+    (tmp_path / "m.glb").write_bytes(glb(*sheet()))
+    q = h3.mesh_quality(tmp_path / "m.glb", triangles_before=9000)
+    assert (q["triangles"], q["triangles_before"], q["crumpled"], q["within_limits"]) == (5000, 9000, False, True)
+    assert q["fold_share"] == 0 and q["long_edge_area_share"] == 0 and q["edges_over_two_faces"] == 0
+    (tmp_path / "m.glb").write_bytes(glb(*sheet(bump=0.04)))                     # folded at every edge
+    q = h3.mesh_quality(tmp_path / "m.glb")
+    assert q["crumpled"] and q["fold_share"] > h3.MESH_CRUMPLED_FOLD_SHARE and "triangles_before" not in q
+    (tmp_path / "m.glb").write_bytes(glb(*sheet(n=4)))                           # few triangles: long edges are expected
+    q = h3.mesh_quality(tmp_path / "m.glb")
+    assert not q["crumpled"] and q["long_edge_area_share"] == 1 and q["longest_edge"] > 0.25
+    v, f = sheet(n=230)                                                          # 105,800 triangles, a few of them huge
+    v = np.concatenate([v, [[0, 0, 1], [1, 0, 1], [1, 1, 1]]])
+    (tmp_path / "m.glb").write_bytes(glb(v, np.concatenate([f, [[len(v) - 3, len(v) - 2, len(v) - 1]]])))
+    q = h3.mesh_quality(tmp_path / "m.glb")
+    assert q["crumpled"] and q["long_edge_area_share"] > 0.25 and q["fold_share"] == 0
+
+
+def finished_job(tmp_path, data):
+    job = h3.new_mesh_job(tmp_path, picture())
+    h3.start_mesh(tmp_path, job)
+    h3.begin(tmp_path, job, "swap")
+    (tmp_path / "out.glb").write_bytes(data)
+    h3.finish(tmp_path, job, "swap", tmp_path / "out.glb")
+    return job
+
+
+def test_the_quality_is_in_the_status_and_a_failed_measurement_fails_nothing(tmp_path):
+    job = finished_job(tmp_path, glb(*sheet()))
+    assert h3.status(tmp_path, job)["quality"] is None
+    h3.record_mesh_quality(tmp_path, job)
+    st = h3.status(tmp_path, job)
+    assert st["quality"]["triangles"] == 5000 and st["swap"]["state"] == "done"
+    bad = finished_job(tmp_path, GLB)
+    assert h3.record_mesh_quality(tmp_path, bad) == {"error": "not measured"}
+    assert h3.status(tmp_path, bad)["swap"]["state"] == "done"
+
+
+def test_redo_runs_only_nodes_26_to_35_from_the_kept_shape_and_keeps_the_first_result(tmp_path):
+    job = finished_job(tmp_path, glb(*sheet()))
+    with pytest.raises(JobError, match="no shape kept"):
+        h3.mesh_redo_graph(tmp_path, job)
+    keep = tmp_path / job / "comfy_out" / "keep"
+    keep.mkdir(parents=True)
+    (keep / h3.MESH_KEEP_FILE).write_bytes(b"kept")
+    g = h3.mesh_redo_graph(tmp_path, job, faces=600_000, remesh=384)
+    assert sorted(g, key=int) == [str(n) for n in range(26, 37)]
+    assert g["36"]["class_type"] == "SyokLoadMesh"
+    assert (g["26"]["inputs"]["resolution"], g["27"]["inputs"]["target_face_count"]) == (384, 600_000)
+    assert (tmp_path / job / "comfy_in" / h3.MESH_KEEP_FILE).read_bytes() == b"kept"
+    assert h3.mesh_redo_graph(tmp_path, job)["27"]["inputs"]["target_face_count"] == 400_000
+    for bad in ({"faces": 2_000_000}, {"faces": 10}, {"remesh": 2048}):
+        with pytest.raises(JobError):
+            h3.mesh_redo_graph(tmp_path, job, **bad)
+    first = (tmp_path / job / "mesh.glb").read_bytes()
+    (tmp_path / "redo.glb").write_bytes(glb(*sheet(n=60)))
+    assert h3.finish_mesh_redo(tmp_path, job, tmp_path / "redo.glb")["triangles"] == 7200
+    assert (tmp_path / job / "mesh.first.glb").read_bytes() == first
+    assert h3.result_path(tmp_path, job, "swap").read_bytes() == (tmp_path / "redo.glb").read_bytes()
+
+
+def test_the_image_has_the_keep_nodes_and_the_redo_uses_no_graphics_card():
+    app = (ROOT / "h3_app.py").read_text()
+    assert '.add_local_dir(HERE / "comfy_nodes" / "syok_keep", f"{COMFY}/custom_nodes/syok_keep")' in app
+    head = app[:app.index("def redo_mesh_job(")].rsplit("@app.function", 1)[1]
+    assert "gpu" not in head
+    body = app[app.index("def redo_mesh_job("):app.index("def redo_mesh(job")]
+    assert '"--cpu", *MESH_COMFY_ARGS' in body and "eng.mesh_redo_graph(JOBS, job, faces, remesh)" in body

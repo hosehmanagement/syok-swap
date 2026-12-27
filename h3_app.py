@@ -117,6 +117,9 @@ MAPANYTHING_REF = "b9e220cd778b8559e8a868a553bc6890e684ae94"         # facebookr
 GSPLAT_REF = "937e29912570c372bed6747a5c9bf85fed877bae"              # nerfstudio-project/gsplat v1.5.3, Apache-2.0
 DINOV2_REF = "b8931f7bf91576930313be2c6d6af376033b35f0"              # facebookresearch/dinov2 BEFORE its non-commercial
 #                                                                      Cell-DINO / XRay-DINO files (cd6f305, a73aeb7)
+
+# ComfyUI's own nodes and the repository's two keep/load nodes; --disable-metadata keeps the graph out of the .glb
+MESH_COMFY_ARGS = ("--disable-all-custom-nodes", "--disable-metadata", "--whitelist-custom-nodes", "syok_keep")
 REGION = [r.strip() for r in os.environ.get("SYOK_H3_REGION", "").split(",") if r.strip()] or None
 HF_SECRET = os.environ.get("SYOK_H3_HF_SECRET", "").strip()
 SECRETS = [modal.Secret.from_name(HF_SECRET)] if HF_SECRET else []
@@ -193,6 +196,7 @@ light = (
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
     .add_local_dir(HERE / "workflows" / "openjutsu", "/opt/syok/workflows/openjutsu")
+    .add_local_dir(HERE / "comfy_nodes" / "syok_keep", f"{COMFY}/custom_nodes/syok_keep")   # the 3D job's keep/load nodes
     .add_local_file(HERE / "licenses" / "DINOv3-LICENSE.md", "/opt/syok/licenses/DINOv3-LICENSE.md")   # fetch_mesh_models
 )
 
@@ -376,10 +380,10 @@ def mesh_job(job: str):
         if missing:
             raise ValueError("Model files are missing on your Modal account: " + ", ".join(missing) + ". Run the fetch step.")
         graph = eng.mesh_graph_for(JOBS, job)
-        # ComfyUI's own nodes only; --disable-metadata keeps the graph out of the .glb the person downloads
         produced = _run_graph(eng, d, graph, eng.MESH_NODES["save"], MESH_MINUTES * 60 - 300,
-                              extra_args=("--disable-all-custom-nodes", "--disable-metadata"), suffix=".glb")
+                              extra_args=MESH_COMFY_ARGS, suffix=".glb")
         eng.finish(JOBS, job, "swap", produced)
+        eng.record_mesh_quality(JOBS, job)
     except Exception as e:
         eng.fail(JOBS, job, "swap", str(e) if isinstance(e, ValueError)
                  else "The 3D model failed. Press again to make a new one.")
@@ -387,6 +391,28 @@ def mesh_job(job: str):
     finally:
         jobs.commit()
     return eng.status(JOBS, job)
+
+
+@app.function(image=image, cpu=8, memory=65536, volumes={JOBS: jobs}, timeout=3 * 3600, max_containers=1)
+def redo_mesh_job(job: str, faces: int = 0, remesh: int = 0):
+    """CPU only, no graphics card: remesh, reduce, unwrap and bake a finished (or failed) 3D job again from its kept shape and
+    colours, with another triangle count or remesh resolution. Not timed on a real shape yet; Modal bills CPU and memory."""
+    eng = _eng()
+    jobs.reload()
+    d = Path(JOBS) / job
+    graph = eng.mesh_redo_graph(JOBS, job, faces, remesh)
+    produced = _run_graph(eng, d, graph, eng.MESH_NODES["save"], 3 * 3600 - 300,
+                          extra_args=("--cpu", *MESH_COMFY_ARGS), suffix=".glb")
+    quality = eng.finish_mesh_redo(JOBS, job, produced)
+    (d / eng.IN_DIR / eng.MESH_KEEP_FILE).unlink(missing_ok=True)     # the copy; the kept file stays in comfy_out
+    jobs.commit()
+    return quality
+
+
+@app.local_entrypoint()
+def redo_mesh(job: str, faces: int = 0, remesh: int = 0):
+    """modal run h3_app.py::redo_mesh --job <id> [--faces 600000] [--remesh 384]"""
+    print(redo_mesh_job.remote(job, faces, remesh))
 
 
 @app.function(image=scan_image, gpu=GPU_SCAN, region=REGION, memory=32768, volumes={MODELS: models, JOBS: jobs},

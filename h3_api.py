@@ -111,8 +111,9 @@ def film_estimate(request):
 MESH_UNAVAILABLE = "3D models are not set up on this engine."
 MESH_DOWNLOADING = ("The 3D model files (about 9 GB) are not on your Modal account yet. They are downloading (CPU only, no "
                     "GPU). Try again in about half an hour.")
-MESH_ESTIMATE_BASIS = ("Not measured yet: no 3D model run has been timed, so there is no time or cost figure. Modal bills "
-                       "the exact amount to your own account.")
+MESH_ESTIMATE_BASIS = ("One Standard run took 426 seconds (about 7 minutes); the whole Modal account's usage rose about US$0.32 "
+                       "between two readings around it (one run, may include other use). That run used earlier surface "
+                       "settings; High has not been timed. Modal bills the exact amount to your own account.")
 
 
 def mesh_estimate(request):
