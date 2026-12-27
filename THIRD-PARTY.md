@@ -35,3 +35,19 @@
     beside the weights on the Volume. Worldwide and royalty-free, no non-commercial limit; it forbids military or warfare
     uses and the development or use of guns or illegal weapons (and other uses Trade Controls prohibit); whoever passes the
     weights on must pass the licence on and show "Built with DINOv3". **Built with DINOv3.**
+- 3D scan job (`scan_core.py`, `scan_gpu.py`, image from `requirements-scan.txt`), installed at build or fetch time, not
+  stored here (package licences as PyPI states them, read 27 Dec 2026):
+  - Code: facebookresearch/map-anything at b9e220cd (Apache-2.0); nerfstudio-project/gsplat at 937e2991 (Apache-2.0, with the
+    GLM submodule, MIT); facebookresearch/dinov2 at b8931f7b (Apache-2.0). `.spz` is written by our own code following
+    nianticlabs/spz (MIT). The Inria 3DGS code, COLMAP / SiftGPU, MoGe-2, DUSt3R / MASt3R / VGGT and SHARP are not used.
+  - Weights: `facebook/map-anything-apache` (Apache-2.0) only, never `facebook/map-anything` (non-commercial).
+  - Python packages: Apache-2.0: hf-xet, huggingface-hub, opencv-python-headless (its wheel bundles FFmpeg, LGPL), requests,
+    safetensors, timm, wadler-lindig. MIT: charset-normalizer, einops, filelock, hydra-core, jaxtyping, markdown-it-py,
+    mdurl, pyyaml, rich, setuptools, triton, urllib3, wheel. BSD: antlr4-python3-runtime, fsspec, idna, jinja2, markupsafe,
+    mpmath, networkx, numpy (its wheel bundles OpenBLAS, BSD, and libgfortran, GPL with the runtime exception), omegaconf,
+    pygments, sympy, torch, torchvision, uniception. Other: certifi (MPL-2.0), tqdm (MPL-2.0 and MIT), ninja (Apache-2.0 and
+    BSD), packaging (Apache-2.0 or BSD-2), pillow (MIT-CMU), typing-extensions (PSF-2.0).
+  - NVIDIA proprietary (NVIDIA's licence, installed with torch): nvidia-cublas, -cuda-cupti, -cuda-nvrtc, -cuda-runtime,
+    -cudnn, -cufft, -curand, -cusolver, -cusparse, -cusparselt, -nccl, -nvjitlink, -nvtx.
+  - System: base image `nvidia/cuda:12.4.1-devel` (NVIDIA CUDA EULA), with git (GPL-2.0), build-essential, libgl1 and
+    libglib2.0-0 (LGPL) from apt.

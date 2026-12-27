@@ -20,6 +20,10 @@ first-and-last-frame model, on the swap's GPU. `fetch` downloads its two files t
 3D models (POST /mesh -> mesh_job): one picture -> one textured .glb with TRELLIS.2 (ComfyUI's own nodes), on the swap's GPU
 type. `fetch` downloads its files too (--no-mesh to skip them).
 
+3D scans (POST /scan -> scan_job): a zip of photos, or one picture -> a Gaussian splat (.spz and .ply) with MapAnything
+(facebook/map-anything-apache) and gsplat, in its OWN image (scan_image; the ComfyUI image is not used). `fetch` downloads
+its weights too (--no-scan to skip them).
+
 Settings chosen at deploy/run time through environment variables (read where `modal deploy` / `modal run` runs):
     SYOK_H3_GPU          GPU for the swap (default "L40S"; openjutsu was only tested on a 16 GB RTX 4060 Ti + 64 GB RAM)
     SYOK_H3_CHECK_GPU    GPU for the mask check (default "L4")
@@ -27,6 +31,7 @@ Settings chosen at deploy/run time through environment variables (read where `mo
     SYOK_H3_FACES_MINUTES  hard cap on one Fix faces run (default 120)
     SYOK_H3_FILM_MINUTES   hard cap on one film clip run (default 60)
     SYOK_H3_MESH_MINUTES   hard cap on one 3D model run (default 45)
+    SYOK_H3_SCAN_GPU     GPU for 3D scans (default: the swap's GPU, L40S). The hard cap on one scan run is 45 minutes, fixed.
     SYOK_H3_REGION       optional Modal region(s), comma separated, e.g. "ap" or "ap-southeast". Unset = no pin (Modal picks).
                          Modal bills a region pin at 1.15x (broad, e.g. "ap") or 1.75x (narrow, e.g. "ap-southeast") of the
                          base price, and whether the user's Modal plan may pin a region at all is NOT verified: see docs/H3.md.
@@ -102,6 +107,16 @@ SWAP_MINUTES = int(os.environ.get("SYOK_H3_SWAP_MINUTES", "240"))   # hard cap o
 FACES_MINUTES = int(os.environ.get("SYOK_H3_FACES_MINUTES", "120"))  # openjutsu: 17 s at 768p took ~28 min on a 4060 Ti
 FILM_MINUTES = int(os.environ.get("SYOK_H3_FILM_MINUTES", "60"))     # hard cap on one film clip run (not measured yet)
 MESH_MINUTES = int(os.environ.get("SYOK_H3_MESH_MINUTES", "45"))     # hard cap on one 3D model run (not measured yet)
+# L40S (48 GB): the geometry model alone is 4.9 GB of weights and looks at up to 120 photos at once; no smaller GPU has been
+# tried, so none clearly fits.
+GPU_SCAN = os.environ.get("SYOK_H3_SCAN_GPU", GPU_SWAP)
+SCAN_MINUTES = 45                                                    # hard cap on one 3D scan run (not measured yet)
+
+# The 3D scan image's pins (licences: THIRD-PARTY.md). Code only; no weights are in the image.
+MAPANYTHING_REF = "b9e220cd778b8559e8a868a553bc6890e684ae94"         # facebookresearch/map-anything, Apache-2.0
+GSPLAT_REF = "937e29912570c372bed6747a5c9bf85fed877bae"              # nerfstudio-project/gsplat v1.5.3, Apache-2.0
+DINOV2_REF = "b8931f7bf91576930313be2c6d6af376033b35f0"              # facebookresearch/dinov2 BEFORE its non-commercial
+#                                                                      Cell-DINO / XRay-DINO files (cd6f305, a73aeb7)
 REGION = [r.strip() for r in os.environ.get("SYOK_H3_REGION", "").split(",") if r.strip()] or None
 HF_SECRET = os.environ.get("SYOK_H3_HF_SECRET", "").strip()
 SECRETS = [modal.Secret.from_name(HF_SECRET)] if HF_SECRET else []
@@ -139,14 +154,41 @@ image = (
     .add_local_dir(HERE / "workflows" / "film", "/opt/syok/workflows/film")
     .add_local_dir(HERE / "workflows" / "mesh", "/opt/syok/workflows/mesh")
 )
+# The 3D scan's own image. NVIDIA's CUDA base image brings nvcc, so gsplat's kernels are compiled while the image is built
+# (on a CPU builder, for the GPU generations below). requirements-scan.txt is the COMPLETE pip list, installed with
+# --no-deps: MapAnything's own dependency list is not used (it would bring GPL packages the scan never imports).
+scan_image = (
+    modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.12")
+    .apt_install("git", "build-essential", "libgl1", "libglib2.0-0")
+    .add_local_file(HERE / "requirements-scan.txt", "/opt/syok/requirements-scan.txt", copy=True)
+    .run_commands("python -m pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cu124 "
+                  "-r /opt/syok/requirements-scan.txt")
+    .env({"CUDA_HOME": "/usr/local/cuda", "FORCE_CUDA": "1", "TORCH_CUDA_ARCH_LIST": "8.0;8.6;8.9;9.0"})
+    .run_commands(f"python -m pip install --no-deps --no-build-isolation "
+                  f"git+https://github.com/nerfstudio-project/gsplat.git@{GSPLAT_REF} "
+                  f"git+https://github.com/facebookresearch/map-anything.git@{MAPANYTHING_REF}")
+    .run_commands(f"git clone -q https://github.com/facebookresearch/dinov2.git /opt/dinov2 && cd /opt/dinov2 "
+                  f"&& git checkout -q {DINOV2_REF}")
+    # Fail the cheap CPU build, not a paid GPU run, when something does not import or gsplat did not compile.
+    .run_commands("python -c 'import gsplat.csrc; from gsplat import rasterization; from gsplat.strategy import MCMCStrategy; "
+                  "from mapanything.models import MapAnything; import torch; "
+                  "torch.hub.load(\"/opt/dinov2\", \"dinov2_vits14\", source=\"local\", pretrained=False)'")
+    .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
+    .add_local_file(HERE / "scan_core.py", "/opt/syok/scan_core.py")
+    .add_local_file(HERE / "scan_gpu.py", "/opt/syok/scan_gpu.py")
+    .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")
+    .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
+    .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
+)
 light = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "libgl1", "libglib2.0-0")
-    .pip_install("numpy<2", "opencv-python-headless<5", "huggingface_hub[hf_transfer]", "fastapi[standard]")
+    .pip_install("numpy<2", "opencv-python-headless<5", "huggingface_hub[hf_transfer]", "fastapi[standard]", "pillow")
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
     .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
     .add_local_file(HERE / "h3_api.py", "/opt/syok/h3_api.py")                       # the web endpoint (web() below)
     .add_local_file(HERE / "h3_territory.py", "/opt/syok/h3_territory.py")           # the licence territory gate
+    .add_local_file(HERE / "scan_core.py", "/opt/syok/scan_core.py")                 # POST /scan's upload checks
     .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
@@ -347,6 +389,73 @@ def mesh_job(job: str):
     return eng.status(JOBS, job)
 
 
+@app.function(image=scan_image, gpu=GPU_SCAN, region=REGION, memory=32768, volumes={MODELS: models, JOBS: jobs},
+              timeout=SCAN_MINUTES * 60, max_containers=1, scaledown_window=GPU_IDLE_SECONDS)
+def scan_job(job: str):
+    """The paid 3D scan run (POST /scan): one press = one run, the splat is the job's "swap" result."""
+    eng = _eng()
+    import scan_core as sc
+    started = time.time()
+    os.environ["HF_HUB_OFFLINE"] = "1"                    # no other weights can be fetched, whatever a library tries
+    jobs.reload()
+    models.reload()
+    eng.begin(JOBS, job, "swap")
+    jobs.commit()
+
+    def progress(text):
+        eng.scan_step(JOBS, job, text)
+        jobs.commit()
+
+    try:
+        missing = eng.scan_missing(MODELS)
+        if missing:
+            raise sc.ScanError("Model files are missing on your Modal account: " + ", ".join(missing)
+                               + ". Run the fetch step.")
+        import numpy as np
+        from PIL import Image
+
+        import scan_gpu
+        settings, paths = eng.scan_job_inputs(JOBS, job)
+        images = [np.asarray(Image.open(p).convert("RGB")) for p in paths]
+        progress("Loading the model")
+        holder = {"model": scan_gpu.load_model(Path(MODELS) / eng.SCAN_FOLDER)}
+
+        def geometry(net):
+            out = scan_gpu.geometry(holder["model"], net)
+            holder.clear()                                # the geometry model is done: its memory goes to the training
+            import torch
+            torch.cuda.empty_cache()
+            return out
+
+        def train(cameras, init, quality, report):
+            return scan_gpu.train(cameras, init, quality, report, deadline=started + eng.SCAN_TRAIN_STOP_MINUTES * 60)
+
+        splats, summary = sc.run_scan(images, settings, scan_gpu.size_for, geometry, train, progress)
+        progress("Writing the file")
+        splats = sc.clean(splats, sc.QUALITY[settings["quality"]]["cap"] if settings["mode"] == "photos" else None)
+        ply = sc.ply_bytes(splats)
+        try:
+            spz = sc.spz_bytes(splats)
+        except Exception as e:                            # the .ply is still a result
+            print("the .spz could not be written:", repr(e))
+            spz = None
+        summary.update(splats=len(splats["xyz"]), format="spz" if spz is not None else "ply",
+                       seconds=round(time.time() - started))
+        eng.finish_scan(JOBS, job, ply, spz, summary)
+    except Exception as e:
+        if isinstance(e, sc.ScanError):                   # our own plain reasons; a library's text is never shown
+            message = str(e)
+        elif "out of memory" in str(e).lower():
+            message = "The graphics card ran out of memory. Send fewer photos, or use the quick setting."
+        else:
+            message = "The 3D scan failed. Send it again to make a new one."
+        eng.fail(JOBS, job, "swap", message)
+        raise
+    finally:
+        jobs.commit()
+    return eng.status(JOBS, job)
+
+
 @app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
 def fetch_models(sources: dict, hybrids: list = None):
     """Download each model file straight into the models Volume (huggingface_hub, inside Modal; nothing on any PC).
@@ -462,6 +571,37 @@ def fetch_mesh_models():
     return got
 
 
+@app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
+def fetch_scan_models():
+    """Download the 3D scan's weights (facebook/map-anything-apache only) if they are not on the Volume yet (CPU only):
+    pinned revision, size and sha256 checked."""
+    eng = _eng()
+    from huggingface_hub import hf_hub_download
+    models.reload()
+    flag = Path(MODELS) / eng.SCAN_FETCH_FLAG
+    flag.write_text(str(time.time()))
+    models.commit()
+    tmp = Path(MODELS) / ".partial-scan"             # its own folder: the other fetches remove theirs when they end
+    got = []
+    try:
+        for m, s in eng.scan_downloads():
+            dest = Path(MODELS) / m["folder"] / m["file"]
+            if dest.is_file():
+                got.append(f"{m['folder']}/{m['file']} (already there)")
+                continue
+            p = Path(hf_hub_download(s["repo_id"], s["path_in_repo"], revision=s["revision"], local_dir=str(tmp)))
+            eng.verify_download(p, s)                # wrong size or sha256: the file is deleted and the fetch fails
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), dest)
+            models.commit()
+            got.append(f"{m['folder']}/{m['file']} (size and sha256 checked)")
+        shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        flag.unlink(missing_ok=True)
+        models.commit()
+    return got
+
+
 @app.function(image=light, volumes={MODELS: models}, cpu=2, timeout=1800)
 def model_sizes(sha: bool = False):
     """Size of every expected model file on the Volume (bytes), the hybrids and film files included, so a short or missing download is
@@ -470,7 +610,7 @@ def model_sizes(sha: bool = False):
     eng = _eng()
     models.reload()
     files = []
-    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES + eng.FILM_MODEL_FILES + eng.MESH_MODEL_FILES:
+    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES + eng.FILM_MODEL_FILES + eng.MESH_MODEL_FILES + eng.SCAN_MODEL_FILES:
         f = Path(MODELS) / m["folder"] / m["file"]
         row = {"name": f"{m['folder']}/{m['file']}", "bytes": f.stat().st_size if f.is_file() else None}
         if m.get("model"):
@@ -488,6 +628,11 @@ def model_sizes(sha: bool = False):
             row.update(model=eng.MESH_MODEL, want_bytes=want["size"], want_sha256=want["sha256"])
             if sha and f.is_file():
                 row["sha256"] = eng.sha256_of(f)
+        elif m["file"] in eng.SCAN_MODEL_SOURCES:
+            want = eng.SCAN_MODEL_SOURCES[m["file"]]
+            row.update(model=eng.SCAN_MODEL, want_bytes=want["size"], want_sha256=want["sha256"])
+            if sha and f.is_file():
+                row["sha256"] = eng.sha256_of(f)
         files.append(row)
     volume_bytes = sum(p.stat().st_size for p in Path(MODELS).rglob("*") if p.is_file())
     return {"files": files, "volume_bytes": volume_bytes}
@@ -502,6 +647,7 @@ def weights_report():
     out["models"] = {k: eng.weights_state(MODELS, model=k) for k in eng.MODEL_CHOICES}
     out["film"] = eng.film_weights_state(MODELS)
     out["mesh"] = eng.mesh_weights_state(MODELS)
+    out["scan"] = eng.scan_weights_state(MODELS)
     return out
 
 
@@ -583,18 +729,21 @@ def web():
                                film_weights_state=lambda: eng.film_weights_state(MODELS),
                                spawn_film_weights=fetch_film_models.spawn, spawn_mesh=mesh_job.spawn,
                                mesh_weights_state=lambda: eng.mesh_weights_state(MODELS),
-                               spawn_mesh_weights=fetch_mesh_models.spawn)
+                               spawn_mesh_weights=fetch_mesh_models.spawn, spawn_scan=scan_job.spawn,
+                               scan_weights_state=lambda: eng.scan_weights_state(MODELS),
+                               spawn_scan_weights=fetch_scan_models.spawn)
 
 
 # ---------------------------------------------------------------- local entry points
 
 @app.local_entrypoint()
-def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True, mesh: bool = True):
+def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True, mesh: bool = True, scan: bool = True):
     """--sources (optional): a JSON file {file: {"repo_id": "owner/name", "path_in_repo": "...", "revision": "..."}} that
     overrides the verified sources built into h3_engine.MODEL_SOURCES. Without it the built-in sources are used.
     --models: the hybrid H3 models to fetch too (comma separated; "" = none). Default: both hybrids (about 42 GB).
     --film (default) / --no-film: the film clip files too (about 23 GB).
-    --mesh (default) / --no-mesh: the 3D model files too (about 9 GB)."""
+    --mesh (default) / --no-mesh: the 3D model files too (about 9 GB).
+    --scan (default) / --no-scan: the 3D scan weights too (about 5 GB)."""
     override = json.loads(Path(sources).read_text()) if sources else {}
     chosen = [m.strip() for m in models.split(",") if m.strip()]
     print("\n".join(fetch_models.remote(override, chosen)))
@@ -602,6 +751,8 @@ def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool =
         print("\n".join(fetch_film_models.remote()))
     if mesh:
         print("\n".join(fetch_mesh_models.remote()))
+    if scan:
+        print("\n".join(fetch_scan_models.remote()))
 
 
 @app.local_entrypoint()
