@@ -423,14 +423,30 @@
    "title": "Decode colours"
   }
  },
- "26": {
-  "class_type": "RemeshMesh",
+ "36": {
+  "class_type": "SyokKeepMesh",
   "inputs": {
    "mesh": [
     "24",
     0
    ],
-   "resolution": 768,
+   "voxel_colors": [
+    "25",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Keep the shape and colours from before the reduction"
+  }
+ },
+ "26": {
+  "class_type": "RemeshMesh",
+  "inputs": {
+   "mesh": [
+    "36",
+    0
+   ],
+   "resolution": 512,
    "sign_mode": "udf",
    "band": 1.0,
    "project_back": 0.0,
@@ -453,7 +469,7 @@
     "26",
     0
    ],
-   "target_face_count": 100000,
+   "target_face_count": 400000,
    "placement_mode": "midpoint"
   },
   "_meta": {
@@ -497,12 +513,12 @@
     0
    ],
    "voxel_colors": [
-    "25",
-    0
+    "36",
+    1
    ],
    "texture_size": 2048,
    "reference_mesh": [
-    "24",
+    "36",
     0
    ]
   },
