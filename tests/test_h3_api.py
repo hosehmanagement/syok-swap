@@ -28,6 +28,19 @@ EU27 = "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK 
 TERRITORY_JSON = {"error": "territory", "message": "MiniMax H3 is not available where you are (US, EU, UK, South Korea)."}
 
 
+class RouterClient(TestClient):
+    """What reaches the app for an H3 job: the Syok router puts the visitor's country on every call, reads and deletes
+    included. A test that passes its own `headers` (also {}) is sent exactly those."""
+
+    def get(self, url, **kw):
+        kw.setdefault("headers", OK)
+        return super().get(url, **kw)
+
+    def delete(self, url, **kw):
+        kw.setdefault("headers", OK)
+        return super().delete(url, **kw)
+
+
 class Rig:
     """Wires the API to fake GPU steps. `calls` counts how often each GPU / download step was started."""
 
@@ -48,7 +61,7 @@ class Rig:
                                   before_read=lambda: self.events.append("r"), after_write=lambda: self.events.append("w"),
                                   probe=lambda p: {"duration": self.seconds, "has_audio": True},
                                   spawn_faces=self.faces, faces_weights_state=lambda: self.faces_weights)
-        self.c = TestClient(app)
+        self.c = RouterClient(app)
 
     def _clip(self, name):
         return make_video(self.tmp / name, SKIN, n=4, fps=24, w=32, h=32)
@@ -410,10 +423,14 @@ def test_unknown_or_malformed_job_ids_are_404(tmp_path, job):
     assert r.c.post(f"/generate/{job}", headers=OK).status_code == 404
 
 
-def test_status_and_delete_work_without_a_country(tmp_path):
-    """A user can always read and delete their own job (the router checks the country on every route anyway)."""
+def test_status_and_delete_need_the_country_for_an_h3_job(tmp_path):
+    """Changed with the mesh job (27 Dec 2026): the router's mesh routes send no country header, so an H3 job must not be
+    readable or deletable without it (see tests/test_h3_mesh.py for every route)."""
     r = Rig(tmp_path)
     job = r.upload().json()["job"]
+    assert r.c.get(f"/status/{job}", headers={}).status_code == 404
+    assert r.c.get(f"/mask/{job}", headers={}).status_code == 404
+    assert r.c.delete(f"/job/{job}", headers={}).status_code == 404 and r.jobs() == [job]
     assert r.c.get(f"/status/{job}").status_code == 200
     assert r.c.get(f"/mask/{job}").status_code == 200
     assert r.c.delete(f"/job/{job}").status_code == 200 and r.jobs() == []

@@ -1,12 +1,13 @@
 name: deploy Syok Swap H3 engine to my Modal
 # Run this in YOUR OWN copy (fork) of this repo. It puts the H3 engine (h3_app.py) in YOUR Modal account, so Modal bills you.
 # Needs two repository secrets: MODAL_TOKEN_ID and MODAL_TOKEN_SECRET.
+# The 3D model job (TRELLIS.2) has no country limit; it uses Meta's DINOv3 weights (licenses/DINOv3-LICENSE.md).
 # MiniMax H3 is licensed only OUTSIDE the US, EU, UK and South Korea (see docs/H3_TERRITORY.md and docs/H3.md): you are the licensee.
 on:
   workflow_dispatch:
     inputs:
       fetch_models:
-        description: "Also download the model files into your Modal Volume: ~51 GB, plus ~42 GB for the two hybrid H3 models and ~23 GB for the film clip job (CPU only; files already there are not downloaded twice)"
+        description: "Also download the model files into your Modal Volume: ~51 GB, plus ~42 GB for the two hybrid H3 models, ~23 GB for the film clip job and ~9 GB for the 3D model job (CPU only; files already there are not downloaded twice)"
         type: boolean
         default: false
 permissions:
