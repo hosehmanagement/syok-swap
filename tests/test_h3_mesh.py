@@ -224,7 +224,7 @@ def test_a_mesh_job_is_started_read_fetched_and_deleted_from_any_country_or_none
     assert set(body) == {"job", "state", "estimate"} and body["state"] == "queued"
     est = body["estimate"]
     assert (est["detail"], est["resolution"], est["faces"], est["texture_size"]) == ("standard", 1024, 400_000, 2048)
-    assert est["swap_minutes"] is None and "426 seconds" in est["basis"] and "US$0.32" in est["basis"]
+    assert est["swap_minutes"] is None and "90 seconds" in est["basis"] and "US$0.05" in est["basis"]
     assert r.calls["mesh"] == 1 and sum(r.calls.values()) == 1
     job = body["job"]
     st = r.c.get(f"/status/{job}", headers=headers).json()
