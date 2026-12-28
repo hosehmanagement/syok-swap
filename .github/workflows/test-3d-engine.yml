@@ -1,8 +1,8 @@
 name: test the Syok 3D engine on my Modal
 # 3D Studio's own photo-to-3D engine (github.com/syok-labs/syok-3d-studio, folder engine/), a separate Modal app "syok-3d-engine".
 # It is here only because this repository already holds the two Modal secrets. Nothing of Syok Swap is used, changed or deployed.
-# This repository is public, so its run logs are too: they show the Modal workspace name, the address (locked, answers 401), the test
-# picture and the test model. GitHub masks the two secrets. Never use a personal photo here.
+# This repository is public, so its run logs are too: they show the test picture and the test
+# model. GitHub masks the two secrets and the Modal account's name. Never use a personal photo here.
 # Starts by hand only. Everything before the last step is free of graphics-card time; the last step makes one model per picture, one after the other.
 on:
   workflow_dispatch:
@@ -16,6 +16,11 @@ on:
         type: choice
         options: ["farmer", "wagon wolf", "boar wagon farmer", "stroller typewriter"]
         default: "farmer"
+      account:
+        description: "Which of my Modal accounts pays (second = the one with free credit left)"
+        type: choice
+        options: ["second", "first"]
+        default: "second"
 permissions:
   contents: read
 concurrency: test-3d-engine
@@ -24,8 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
-      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      # never falls back to the other account: a missing key stops the run in the first Modal step
+      MODAL_TOKEN_ID: ${{ inputs.account == 'first' && secrets.MODAL_TOKEN_ID || inputs.account == 'second' && secrets.MODAL_TOKEN_ID_2 || '' }}
+      MODAL_TOKEN_SECRET: ${{ inputs.account == 'first' && secrets.MODAL_TOKEN_SECRET || inputs.account == 'second' && secrets.MODAL_TOKEN_SECRET_2 || '' }}
       SYOK_3D_MAX_SECONDS: "600"   # the run stops itself here; the US$0.71 counts this, the start of the machine and its switch-off
     defaults:
       run:
@@ -40,6 +46,18 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install modal==1.7.1 numpy==2.5.5 scipy==1.18.1 pillow==13.0.0
+      - name: Free - the keys work, and the account's name stays out of this public log
+        run: |
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET" || { echo "The two keys of this Modal account are not in this repository's secrets yet."; exit 1; }
+          python - <<'PY'
+          import asyncio, os
+          from modal.config import _lookup_workspace, config
+          r = asyncio.run(_lookup_workspace(config["server_url"], os.environ["MODAL_TOKEN_ID"], os.environ["MODAL_TOKEN_SECRET"]))
+          names = sorted({n for n in (r.workspace_name, r.username) if n}, key=len, reverse=True)
+          for n in names: print("::add-mask::" + n)
+          with open(os.environ["GITHUB_ENV"], "a") as f: f.write("ACCOUNT_NAMES=" + " ".join(names) + "\n")
+          print("The keys work.")
+          PY
       - name: The five test pictures (Microsoft's own TRELLIS.2 examples, MIT; checked by sha256)
         run: |
           mkdir -p out
@@ -82,6 +100,11 @@ jobs:
             modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$name.glb" --tries 4 --detail standard --seed 7 2>&1 | tee "out/$name.log" || { bad=1; echo "$name did not finish"; }
           done
           exit $bad
+      - name: Take the account's name out of the saved logs
+        if: ${{ always() }}
+        run: |
+          mkdir -p out
+          for n in $ACCOUNT_NAMES; do grep -rlF --include='*.log' -- "$n" out | xargs -r sed -i "s/${n//./\\.}/account/g" || true; done
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
