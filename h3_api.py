@@ -111,9 +111,9 @@ def film_estimate(request):
 MESH_UNAVAILABLE = "3D models are not set up on this engine."
 MESH_DOWNLOADING = ("The 3D model files (about 9 GB) are not on your Modal account yet. They are downloading (CPU only, no "
                     "GPU). Try again in about half an hour.")
-MESH_ESTIMATE_BASIS = ("One Standard run took 426 seconds (about 7 minutes); the whole Modal account's usage rose about US$0.32 "
-                       "between two readings around it (one run, may include other use). That run used earlier surface "
-                       "settings; High has not been timed. Modal bills the exact amount to your own account.")
+MESH_ESTIMATE_BASIS = ("One Standard run on 28 Dec 2026 took 90 seconds on the graphics card, about US$0.05, plus the card's "
+                       "start and idle time (one run). High has not been timed. Modal bills the exact amount to your own "
+                       "account.")
 
 
 def mesh_estimate(request):
@@ -128,8 +128,9 @@ SCAN_UNAVAILABLE = "3D scans are not set up on this engine."
 SCAN_DOWNLOADING = ("The 3D scan model files (about 5 GB) are not on your Modal account yet. They are downloading (CPU only, "
                     "no GPU). Try again in about half an hour.")
 SCAN_TOO_BIG = "That upload is over 96 MB. Use fewer or smaller photos."
-SCAN_ESTIMATE_BASIS = ("Not measured yet: no 3D scan run has been timed, so there is no time or cost figure. A run is stopped "
-                       "after 45 minutes. Modal bills the exact amount to your own account.")
+SCAN_ESTIMATE_BASIS = ("One place from one picture took 29 seconds on the graphics card on 28 Dec 2026, about US$0.02, plus the "
+                       "card's start and idle time (one run). Photos have not been timed: such a run is stopped after 45 "
+                       "minutes. Modal bills the exact amount to your own account.")
 SCAN_FORMAT_HEADER = "X-Scan-Format"
 
 

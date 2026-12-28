@@ -58,6 +58,11 @@ PLACED_AGREE = 0.10                      # share of one photo's points another p
 AGREE_DEPTH = 0.05                       # "also see" = the depths agree within 5%
 PLACED_NEEDED = 0.60                     # fewer placed photos than this: nothing is made
 EDGE_JUMP = 0.04                         # picture mode: a neighbouring pixel this much nearer/farther = a depth edge
+SKY_FROM = 10                            # ... a pixel without depth this far from any good one = sky: it goes on the backdrop
+SAME_COLOUR = 20                         # ... colours (0-255) this close belong together
+BACKDROP = 1.5                           # ... the backdrop's distance, times the farthest thing seen
+BEHIND, BEHIND_JUMP = 28, 0.08           # ... how many pixels a farther surface goes on behind a nearer one; the depth step
+PICTURE_NEEDED = 0.02                    # ... less than this share of the picture with a depth: nothing is made
 
 
 class ScanError(ValueError):
@@ -312,33 +317,107 @@ def depth_edges(z, valid, jump=EDGE_JUMP):
     return edge
 
 
-def picture_splats(pts_cam, mask, fx, colours, factor=1):
-    """One splat per pixel of one picture. pts_cam (h, w, 3, OpenCV), mask (h, w), fx in model pixels, colours
-    (h*factor, w*factor, 3 uint8). factor 2 puts four splats on every model pixel, their places interpolated - only where
-    all the pixels they are interpolated from are good, so nothing bridges a depth edge. The unseen side stays empty."""
-    h, w = mask.shape
-    good = mask & (pts_cam[..., 2] > 0)
-    good &= ~depth_edges(pts_cam[..., 2], good)
-    if factor == 1:
-        pts, keep = pts_cam, good
-    else:
-        ys = np.clip((np.arange(h * factor) + 0.5) / factor - 0.5, 0, h - 1)
-        xs = np.clip((np.arange(w * factor) + 0.5) / factor - 0.5, 0, w - 1)
-        y0, x0 = np.floor(ys).astype(int), np.floor(xs).astype(int)
-        y1, x1 = np.minimum(y0 + 1, h - 1), np.minimum(x0 + 1, w - 1)
-        wy, wx = (ys - y0)[:, None, None], (xs - x0)[None, :, None]
-        top = pts_cam[y0][:, x0] * (1 - wx) + pts_cam[y0][:, x1] * wx
-        bottom = pts_cam[y1][:, x0] * (1 - wx) + pts_cam[y1][:, x1] * wx
-        pts = top * (1 - wy) + bottom * wy
-        keep = good[y0][:, x0] & good[y0][:, x1] & good[y1][:, x0] & good[y1][:, x1]
-    p = pts[keep]
-    n = len(p)
-    size = p[:, 2] / (fx * factor) * 0.7
-    flip = np.array([1.0, -1.0, -1.0])                     # OpenCV camera -> y up, looking towards -z
+def _around(h, w):
+    """For each of the 8 directions: (the pixels that look, the neighbours they look at), as slices of an (h, w) grid."""
+    for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+        yield ((slice(max(dy, 0), h + min(dy, 0)), slice(max(dx, 0), w + min(dx, 0))),
+               (slice(max(-dy, 0), h + min(-dy, 0)), slice(max(-dx, 0), w + min(-dx, 0))))
+
+
+def fill_depth(z, good, rgb):
+    """A depth for EVERY pixel, so the picture has no holes from where it was taken. Pixels more than SKY_FROM away from any
+    good one (sky, a bright window) go on a backdrop behind everything. The rest (the smeared pixels at depth edges) join the
+    touching surface, backdrop included, whose colour is closest: nothing hangs between two surfaces."""
+    h, w = z.shape
+    rgb = rgb.astype(np.float32)
+    near = good.copy()
+    for _ in range(SKY_FROM):
+        grown = near.copy()
+        for to, fr in _around(h, w):
+            grown[to] |= near[fr]
+        near = grown
+    z = np.where(good, z, np.quantile(z[good], 0.99) * BACKDROP).astype(np.float32)
+    known = good | ~near
+    while not known.all():
+        best = np.full((h, w), np.inf, np.float32)
+        new = z.copy()
+        for to, fr in _around(h, w):
+            cost = np.where(known[fr] & ~known[to], np.abs(rgb[to] - rgb[fr]).mean(axis=-1), np.inf)
+            better = cost < best[to]
+            best[to] = np.where(better, cost, best[to])
+            new[to] = np.where(better, z[fr], new[to])
+        sure = best < SAME_COLOUR                            # clear matches first; a doubtful pixel waits for the other side
+        sure = sure if sure.any() else np.isfinite(best)
+        z = np.where(sure, new, z)
+        known |= sure
+    return z
+
+
+def behind(z, rgb):
+    """A second layer: each farther surface goes on for BEHIND pixels behind the nearer one that hides it, in the colours
+    beside it, so a small turn shows no gap. Returns (depth, colour, where)."""
+    h, w = z.shape
+    depth, colour, hidden = z.copy(), rgb.astype(np.float32), np.zeros((h, w), bool)
+    for _ in range(BEHIND):
+        far = np.zeros((h, w), np.float32)
+        for to, fr in _around(h, w):
+            far[to] = np.maximum(far[to], np.where((depth[fr] > z[to] * (1 + BEHIND_JUMP)) & ~hidden[to], depth[fr], 0))
+        new = far > 0
+        if not new.any():
+            break
+        count, total = np.zeros((h, w, 1), np.float32), np.zeros((h, w, 3), np.float32)
+        for to, fr in _around(h, w):
+            use = (new[to] & (depth[fr] > far[to] * (1 - BEHIND_JUMP)))[..., None]
+            count[to] += use
+            total[to] += colour[fr] * use
+        depth = np.where(new, far, depth)
+        colour = np.where(new[..., None], total / np.maximum(count, 1), colour)
+        hidden |= new
+    return depth, colour, hidden
+
+
+def sharper_depth(z, small, big, factor):
+    """Depth for `factor` times more pixels. Between pixels of one surface it is interpolated; at a depth edge a new pixel
+    takes the depth of the neighbour whose colour is closest to its own, so nothing bridges the edge."""
+    h, w = z.shape
+    ys = np.clip((np.arange(h * factor) + 0.5) / factor - 0.5, 0, h - 1)
+    xs = np.clip((np.arange(w * factor) + 0.5) / factor - 0.5, 0, w - 1)
+    y0, x0 = np.floor(ys).astype(int), np.floor(xs).astype(int)
+    y1, x1 = np.minimum(y0 + 1, h - 1), np.minimum(x0 + 1, w - 1)
+    wy, wx = (ys - y0)[:, None], (xs - x0)[None]
+    corners = [(y0, x0, (1 - wy) * (1 - wx)), (y0, x1, (1 - wy) * wx), (y1, x0, wy * (1 - wx)), (y1, x1, wy * wx)]
+    depths = np.stack([z[y][:, x] for y, x, _ in corners])
+    smooth = sum(d * weight for d, (_, _, weight) in zip(depths, corners))
+    cost = np.stack([np.abs(small[y][:, x].astype(np.float32) - big).mean(axis=-1) for y, x, _ in corners])
+    picked = np.take_along_axis(depths, cost.argmin(axis=0)[None], axis=0)[0]
+    return np.where(depths.max(axis=0) > depths.min(axis=0) * (1 + EDGE_JUMP), picked, smooth)
+
+
+def picture_splats(z, mask, K, small, big, factor=1):
+    """One picture -> splats. z, mask (h, w): the model's depth and what it is sure of; K its intrinsics (pixel centres count
+    from 0); small (h, w, 3 uint8) the model's picture, big the same view `factor` times larger. Every pixel gets a splat, and
+    a layer behind the depth edges fills small turns. Turning far still shows gaps: nothing is known there."""
+    good = mask & np.isfinite(z) & (z > 0)
+    good &= ~depth_edges(np.where(good, z, 0), good)
+    if good.mean() < PICTURE_NEEDED:
+        raise ScanError("No shape could be read from this picture. Try another picture.")
+    z = fill_depth(np.where(good, z, 0), good, small)
+    hidden_z, hidden_rgb, hidden = behind(z, small)
+    layers = [(sharper_depth(z, small, big, factor) if factor > 1 else z, big, np.ones(big.shape[:2], bool), factor),
+              (hidden_z, hidden_rgb, hidden, 1)]
+    out = []
+    for depth, colours, keep, f in layers:
+        v, u = np.nonzero(keep)
+        d = depth[keep].astype(np.float64)
+        x = ((u + 0.5) / f - 0.5 - K[0][2]) / K[0][0] * d
+        y = ((v + 0.5) / f - 0.5 - K[1][2]) / K[1][1] * d
+        out.append((np.stack([x, -y, -d], axis=1), colours[keep], d / (K[0][0] * f) * 0.7))   # y up, looking towards -z
+    xyz, rgb, size = (np.concatenate(part) for part in zip(*out))
+    n = len(xyz)
     quat = np.zeros((n, 4), np.float32)
     quat[:, 0] = 1
-    return {"xyz": (p * flip).astype(np.float32),
-            "f_dc": ((colours[keep] / 255.0 - 0.5) / SH_C0).astype(np.float32),
+    return {"xyz": xyz.astype(np.float32),
+            "f_dc": ((rgb / 255.0 - 0.5) / SH_C0).astype(np.float32),
             "opacity": np.full(n, math.log(0.99 / 0.01), np.float32),
             "log_scale": np.repeat(np.log(np.maximum(size, 1e-5))[:, None], 3, axis=1).astype(np.float32),
             "quat": quat}
@@ -361,9 +440,7 @@ def run_scan(images, settings, size_for, geometry, train, progress=lambda text: 
             box = crop_box(images[0].shape[1], images[0].shape[0], w, h)
             big = np.asarray(Image.fromarray(images[0]).resize((w * factor, h * factor), Image.LANCZOS, box=box))
         progress("Making one splat per pixel")
-        splats = picture_splats(view["pts_cam"], view["mask"], float(view["K"][0][0]), big, factor)
-        if not len(splats["xyz"]):
-            raise ScanError("No shape could be read from this picture. Try another picture.")
+        splats = picture_splats(view["pts_cam"][..., 2], view["mask"], view["K"], net[0], big, factor)
         return splats, {"mode": "picture", "quality": settings["quality"], "photos_used": 1, "photos_placed": 1,
                         "steps": 0, "up": "assumed from the picture"}
 

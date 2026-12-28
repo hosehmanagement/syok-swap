@@ -362,20 +362,62 @@ def test_depth_edges_are_found_on_both_sides():
     assert not sc.depth_edges(wall_view(camera(0, 0.5))["pts_cam"][..., 2], mask).any()      # a slanted wall is no edge
 
 
+K = wall_view(camera())["K"]
+
+
+def two_colours(factor=1, split=SIZE[0] // 2):
+    """Red on the left, blue from column `split` on (counted in model pixels)."""
+    out = np.zeros((SIZE[1] * factor, SIZE[0] * factor, 3), np.uint8)
+    out[:, :split * factor] = (200, 0, 0)
+    out[:, split * factor:] = (0, 0, 200)
+    return out
+
+
 @pytest.mark.parametrize("factor", [1, 2])
-def test_one_splat_per_pixel_nothing_across_the_edge_and_nothing_behind(factor):
+def test_every_pixel_gets_a_splat_and_none_hangs_between_two_surfaces(factor):
     pts, mask = step_scene()
     mask[0, 0] = False
-    colours = np.full((SIZE[1] * factor, SIZE[0] * factor, 3), 255, np.uint8)
-    s = sc.picture_splats(pts, mask, FOCAL, colours, factor)
-    total = SIZE[0] * SIZE[1] * factor ** 2
-    assert total * 0.9 < len(s["xyz"]) < total
+    s = sc.picture_splats(pts[..., 2], mask, K, two_colours(), two_colours(factor), factor)
+    front = SIZE[0] * SIZE[1] * factor ** 2                  # the picture's own splats come first, then the layer behind
+    assert len(s["xyz"]) > front
     depth = -s["xyz"][:, 2]                                  # y up, looking towards -z
-    assert set(np.round(depth, 3)) == {2.0, 4.0}             # no splat hangs between the two depths
-    assert np.allclose(0.5 + sc.SH_C0 * s["f_dc"], 1) and (s["quat"][:, 0] == 1).all()
-    assert np.allclose(np.exp(s["log_scale"][:, 0]), depth / (FOCAL * factor) * 0.7)
-    top = s["xyz"][np.argmax(s["xyz"][:, 1])]
-    assert top[1] > 0                                        # the picture's top is up
+    assert set(np.round(depth, 3)) == {2.0, 4.0}
+    red = s["f_dc"][:front, 0] > s["f_dc"][:front, 2]
+    assert (depth[:front][red] == 2).all() and (depth[:front][~red] == 4).all()       # each side kept its own edge pixels
+    assert np.allclose(np.exp(s["log_scale"][:front, 0]), depth[:front] / (FOCAL * factor) * 0.7)
+    assert (s["quat"][:, 0] == 1).all()
+    back = s["xyz"][:front] * [1, -1, -1]                    # seen from the camera, every splat is on its own pixel
+    u = (back[:, 0] / back[:, 2] * FOCAL + K[0, 2] + 0.5) * factor - 0.5
+    v = (back[:, 1] / back[:, 2] * FOCAL + K[1, 2] + 0.5) * factor - 0.5
+    assert np.allclose(u.reshape(SIZE[1] * factor, -1), np.arange(SIZE[0] * factor)[None], atol=1e-3)
+    assert np.allclose(v.reshape(SIZE[1] * factor, -1), np.arange(SIZE[1] * factor)[:, None], atol=1e-3)
+
+
+def test_the_farther_surface_goes_on_behind_the_nearer_one_and_never_in_front():
+    pts, mask = step_scene()
+    depth, colour, hidden = sc.behind(pts[..., 2], two_colours())
+    assert hidden[:, SIZE[0] // 2 - 1].all() and not hidden[:, SIZE[0] // 2:].any()
+    assert hidden.sum(axis=1).max() <= sc.BEHIND
+    assert (depth[hidden] == 4).all() and (colour[hidden] == (0, 0, 200)).all()
+    wall = np.full(pts.shape[:2], 3.0, np.float32)
+    assert not sc.behind(wall, two_colours())[2].any()       # one flat wall hides nothing
+
+
+def test_sky_goes_on_a_backdrop_and_an_edge_pixel_joins_the_colour_it_has():
+    z = np.full((SIZE[1], SIZE[0]), 5.0, np.float32)
+    good = np.zeros(z.shape, bool)
+    good[:, :20] = True                                      # a red house up to column 20 with depth, then nothing known
+    out = sc.fill_depth(z, good, two_colours(split=24))      # ... but the picture shows it is red up to column 24
+    assert (out[:, :24] == 5).all() and np.allclose(out[:, 24:], 5 * sc.BACKDROP)
+
+
+@pytest.mark.parametrize("share", [0, 0.01])
+def test_a_picture_without_a_shape_is_a_plain_failure(share):
+    pts, mask = step_scene()
+    mask[:] = False
+    mask[:1, :int(share * mask.size)] = True
+    with pytest.raises(sc.ScanError, match="No shape could be read"):
+        sc.picture_splats(np.where(mask, pts[..., 2], np.nan), mask, K, two_colours(), two_colours())
 
 
 # ---------------------------------------------------------------- the run
@@ -613,7 +655,7 @@ def test_a_scan_is_started_read_fetched_and_deleted_from_any_country_or_none(tmp
     assert set(body) == {"job", "state", "estimate"} and body["state"] == "queued"
     est = body["estimate"]
     assert (est["mode"], est["quality"], est["photos"], est["steps"], est["limit_minutes"]) == ("photos", "quick", 4, 7000, 45)
-    assert est["swap_minutes"] is None and "Not measured yet" in est["basis"]
+    assert est["swap_minutes"] is None and "Photos have not been timed" in est["basis"] and "29 seconds" in est["basis"]
     assert r.calls["scan"] == 1 and sum(r.calls.values()) == 1
     job = body["job"]
     st = r.c.get(f"/status/{job}", headers=headers).json()
