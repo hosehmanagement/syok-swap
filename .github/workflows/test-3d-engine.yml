@@ -14,8 +14,8 @@ on:
       pictures:
         description: "Which pictures (wolf = the boar, changed in words into a blue robot wolf)"
         type: choice
-        options: ["wagon wolf", "boar wagon farmer", "stroller typewriter"]
-        default: "wagon wolf"
+        options: ["farmer", "wagon wolf", "boar wagon farmer", "stroller typewriter"]
+        default: "farmer"
 permissions:
   contents: read
 concurrency: test-3d-engine
@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: syok-labs/syok-3d-studio
-          ref: 35951f989c5318cdd75b19d7fcae2b112e091071
+          ref: 31cdbe1d23f95572d444401047b84ab162d893df
           persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
