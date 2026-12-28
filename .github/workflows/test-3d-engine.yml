@@ -12,10 +12,10 @@ on:
         type: boolean
         default: true
       pictures:
-        description: "Which pictures"
+        description: "Which pictures (wolf = the boar, changed in words into a blue robot wolf)"
         type: choice
-        options: ["boar wagon farmer", "stroller typewriter"]
-        default: "boar wagon farmer"
+        options: ["wagon wolf", "boar wagon farmer", "stroller typewriter"]
+        default: "wagon wolf"
 permissions:
   contents: read
 concurrency: test-3d-engine
@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: syok-labs/syok-3d-studio
-          ref: f91eb51c4977982a9616df89ab4709da407f546e
+          ref: 35951f989c5318cdd75b19d7fcae2b112e091071
           persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
@@ -77,7 +77,9 @@ jobs:
           bad=0
           for name in $PICTURES; do
             echo "=== $name"
-            modal run app.py::make --photo "out/$name.webp" --out "out/$name.glb" --tries 4 --detail standard --seed 7 2>&1 | tee "out/$name.log" || { bad=1; echo "$name did not finish"; }
+            photo=$name; change=""
+            if [ "$name" = wolf ]; then photo=boar; change="Turn it into a blue robot wolf"; fi
+            modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$name.glb" --tries 4 --detail standard --seed 7 2>&1 | tee "out/$name.log" || { bad=1; echo "$name did not finish"; }
           done
           exit $bad
       - uses: actions/upload-artifact@v4
