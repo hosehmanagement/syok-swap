@@ -1,4 +1,4 @@
-# The COMPLETE pip list of h3_app.py's lips_image (Python 3.10, Linux x86-64): TBDub 19e18e4b's own requirements.txt plus its
+# The COMPLETE pip list of h3_app.py's lips_image (Python 3.11, Linux x86-64): TBDub 19e18e4b's own requirements.txt plus its
 # torch 2.9.0 / torchvision 0.24.0 for CUDA 12.8, resolved once (29 Dec 2026), ready-made wheels only. Installed with --no-deps.
 absl-py==2.5.1
 annotated-doc==0.0.6
@@ -13,7 +13,6 @@ contourpy==1.3.2
 cycler==0.12.1
 diffusers==0.36.0
 einops==0.8.2
-exceptiongroup==1.3.2
 ffmpeg-python==0.2.0
 filelock==4.1.0
 flatbuffers==26.12.11
