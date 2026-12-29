@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: syok-labs/syok-3d-studio
-          ref: 31cdbe1d23f95572d444401047b84ab162d893df
+          ref: 0100c5ab3595a4725ceeb40fcbba181ed520facd
           persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
