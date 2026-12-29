@@ -60,16 +60,25 @@ territory tick on this route):
     (application/octet-stream, syok-scan-{job}.spz, header X-Scan-Format: spz; ?format=ply gives the .ply) and DELETE /job.
     /health gains "scan".
 
+Movement (sentences and, optionally, a walking path -> a person's movement; NVIDIA Kimodo, whose licence is worldwide: NO
+country check):
+    POST   /motion          json {"segments": [{"text", "seconds"}], "path"?, "heading"?, "seed"?} (rules in motion_core.py)
+                            -> {"job", "state": "queued", "estimate"}; the PAID run starts at once. A bad field: 400; over
+                            32 KB: 413. Model files not there yet: 409 {"weights": "downloading", ...} and their download
+                            (CPU only) starts once.
+    The job is read with GET /status ("kind": "motion"), GET /result (application/json, syok-motion-{job}.json) and DELETE
+    /job. /health gains "motion".
+
 NEW WORDS ON A VIDEO (TBDub, no country limit): POST /lips, multipart video (one person), audio (the new words) and
     consent=yes, optional seed -> {"job", "state": "queued", "estimate"}. The face is checked on a CPU first; the PAID run
     starts by itself only when the face is good. GET /status says "kind": "lips"; /result is an .mp4 that carries the "AI"
     mark, with the header X-Syok-Kind: lips. /health gains "lips".
 
-SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh, scan or lips job is
+SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh, scan, lips or motion job is
 served without the country header. A MiniMax H3 swap or film job is NOT: without the header it is 404 "Unknown job." (the
 Syok router's mesh and scan routes send no header, and they must find no H3 job), and with a blocked or malformed one it is
-451. POST /swap, /film, /generate, /fixfaces and /setup keep their territory gate, /mesh can only ever make a mesh job and
-/scan only a scan job.
+451. POST /swap, /film, /generate, /fixfaces and /setup keep their territory gate, /mesh can only ever make a mesh job,
+/scan only a scan job and /motion only a motion job.
 
 Fix faces licence note (shown to the user by the web card too): it uses the InsightFace buffalo_l face model, licensed for
 non-commercial research only, and Ultralytics YOLO weights (AGPL-3.0). That is why it is opt-in and never automatic.
@@ -80,6 +89,7 @@ from pathlib import Path
 import h3_engine as h3
 import h3_territory as terr
 import lips_core
+import motion_core
 import scan_core
 import texture_service as tsvc
 
@@ -150,6 +160,22 @@ def scan_estimate(request):
             "basis": SCAN_ESTIMATE_BASIS}
 
 
+MOTION_UNAVAILABLE = "Movements are not set up on this engine."
+MOTION_DOWNLOADING = ("The movement model files (about 2.4 GB) are not on your Modal account yet. They are downloading (CPU "
+                      "only, no GPU). Try again in a few minutes.")
+MOTION_TOO_BIG = "That request is too big. Use shorter sentences or fewer path points."
+MOTION_NOT_JSON = 'Send JSON like {"segments": [{"text": "a person waves", "seconds": 3}]}.'
+MOTION_ESTIMATE_BASIS = ("Not measured yet: no movement run has been timed, so there is no time or cost figure. Modal bills "
+                         "the exact amount to your own account.")
+
+
+def motion_estimate(request):
+    """The swap estimate's shape where it fits, with no number that was not measured."""
+    return {"approx": True, "clips": 1, "seconds": sum(s["seconds"] for s in request["segments"]),
+            "limit_minutes": h3.MOTION_CAP_MINUTES, "check_minutes": None, "swap_minutes": None,
+            "basis": MOTION_ESTIMATE_BASIS}
+
+
 LIPS_UNAVAILABLE = "New words on a video is not set up on this engine."
 LIPS_DOWNLOADING = ("The files for new words on a video (about 15 GB) are not on your Modal account yet. They are downloading "
                     "(CPU only, no GPU). Try again in about half an hour.")
@@ -165,6 +191,8 @@ def lips_estimate(request):
 
 
 def job_estimate(st):
+    if st["kind"] == "motion":
+        return motion_estimate(st["request"])
     if st["kind"] == "lips":
         return lips_estimate(st["request"])
     if st["kind"] == "scan":
@@ -218,7 +246,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
                  model_weights_state=None, spawn_model_weights=None, spawn_film=None, film_weights_state=None,
                  spawn_film_weights=None, spawn_mesh=None, mesh_weights_state=None, spawn_mesh_weights=None, spawn_scan=None,
                  scan_weights_state=None, spawn_scan_weights=None, spawn_lips=None, lips_weights_state=None,
-                 spawn_lips_weights=None, measure=lips_core.measure):
+                 spawn_lips_weights=None, measure=lips_core.measure, spawn_motion=None, motion_weights_state=None,
+                 spawn_motion_weights=None):
     """`spawn_check(job)` / `spawn_swap(job)` / `spawn_faces(job)` start the GPU steps, `spawn_weights()` starts the model
     download (it fetches every missing file, the Fix faces ones included, never the hybrids), `weights_state()` and
     `faces_weights_state()` -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files).
@@ -228,7 +257,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     film clips; without them POST /film answers 501 and /health has no "film". `spawn_mesh(job)`, `mesh_weights_state()` and
     `spawn_mesh_weights()` are the same for 3D models (POST /mesh, /health "mesh"), and `spawn_scan(job)`,
     `scan_weights_state()`, `spawn_scan_weights()` for 3D scans (POST /scan, /health "scan"), and `spawn_lips(job)`,
-    `lips_weights_state()`, `spawn_lips_weights()` for new words on a video (POST /lips, /health "lips")."""
+    `lips_weights_state()`, `spawn_lips_weights()` for new words on a video (POST /lips, /health "lips"), and
+    `spawn_motion(job)`, `motion_weights_state()`, `spawn_motion_weights()` for movements (POST /motion, /health "motion")."""
     from fastapi import FastAPI, File, Form, Header, Request, UploadFile
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import FileResponse, JSONResponse
@@ -261,11 +291,13 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
 
     lips_on = None not in (spawn_lips, lips_weights_state, spawn_lips_weights)
 
+    motion_on = None not in (spawn_motion, motion_weights_state, spawn_motion_weights)
+
     def open_job(job, country_header):
         """The SAFETY RULE for the routes that read or delete a job, decided by the job's own recorded kind (see the module
         text). Call it after before_read(). An unknown id raises 404 here."""
         if h3.is_mesh_job(root, job) or h3.is_scan_job(root, job) or h3.is_lips_job(root, job) \
-                or h3.is_other_engine_job(root, job):
+                or h3.is_motion_job(root, job) or h3.is_other_engine_job(root, job):
             return
         if country_header is None:
             raise tsvc.JobError("Unknown job.", 404)
@@ -294,7 +326,9 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         scan = {"scan": {"ready": scan_weights_state() == "ready", "modes": list(scan_core.MODES),
                          "qualities": list(scan_core.QUALITIES)}} if scan_on else {}
         lips = {"lips": {"ready": lips_weights_state() == "ready", "seconds": int(lips_core.MAX_SECONDS)}} if lips_on else {}
-        return {**film, **mesh, **scan, **lips, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
+        motion = {"motion": {"ready": motion_weights_state() == "ready", "seconds": int(motion_core.MAX_SECONDS),
+                             "segment_seconds": int(motion_core.SEGMENT_SECONDS[1])}} if motion_on else {}
+        return {**film, **mesh, **scan, **lips, **motion, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
                 "label": terr.ENGINE_LABEL, "territory": TERRITORY_SUMMARY,
                 "limits": {"video_mb": tsvc.MAX_VIDEO_BYTES // 2**20, "photo_mb": tsvc.MAX_PHOTO_BYTES // 2**20,
                            "seconds": int(h3.MAX_SECTION_SECONDS), "keep_days": tsvc.JOB_TTL_SECONDS // 86400},
@@ -423,6 +457,43 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"job": job, "state": "queued",
                 "estimate": mesh_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
 
+    @app.post("/motion")
+    async def motion(request: Request):
+        # No country header and no tick: neither model has a country limit. Only a movement job can come out of this route.
+        if not motion_on:
+            return film_error(MOTION_UNAVAILABLE, 501)
+        raw = bytearray()
+        async for chunk in request.stream():                 # never holds more than the limit, whatever the length header says
+            raw += chunk
+            if len(raw) > motion_core.MAX_BODY_BYTES:
+                return film_error(MOTION_TOO_BIG, 413)
+        try:
+            body = json.loads(bytes(raw))
+        except (ValueError, RecursionError):
+            return film_error(MOTION_NOT_JSON, 400)
+        try:
+            # every field is checked before anything is downloaded, stored or started
+            settings = motion_core.normalize(body)
+            before_read()
+            state = motion_weights_state()
+            if state != "ready":
+                if state == "missing":
+                    spawn_motion_weights()
+                return film_error(MOTION_DOWNLOADING, 409, weights="downloading")
+            job = h3.new_motion_job(root, settings)
+        except tsvc.JobError as e:
+            return film_error(str(e), e.status)
+        h3.start_motion(root, job)
+        after_write()
+        try:
+            spawn_motion(job)
+        except Exception:
+            h3.fail(root, job, "swap", "The movement could not start: nothing was made. Press again.")
+            after_write()
+            return film_error("The movement could not start on your Modal account. Try again.", 500)
+        return {"job": job, "state": "queued",
+                "estimate": motion_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
+
     async def scan_upload(form, mode):
         """[JPEG bytes] of what was uploaded, checked. Exactly the field the mode names, exactly once."""
         name, other = ("photos", "picture") if mode == "photos" else ("picture", "photos")
@@ -549,6 +620,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     def result(job: str, request: Request, x_syok_country: str = Header(None)):
         before_read()
         open_job(job, x_syok_country)
+        if h3.is_motion_job(root, job):
+            return FileResponse(h3.motion_result(root, job), media_type="application/json", filename=f"syok-motion-{job}.json")
         if h3.is_scan_job(root, job):
             wanted = request.query_params.get("format")
             if wanted not in (None, "spz", "ply"):

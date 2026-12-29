@@ -57,3 +57,22 @@
     -cudnn, -cufft, -curand, -cusolver, -cusparse, -cusparselt, -nccl, -nvjitlink, -nvtx.
   - System: base image `nvidia/cuda:12.4.1-devel` (NVIDIA CUDA EULA), with git (GPL-2.0), build-essential, libgl1 and
     libglib2.0-0 (LGPL) from apt.
+- Movement job (`motion_core.py`, `motion_gpu.py`, image from `requirements-motion.txt`), installed at build or fetch
+  time, not stored here (licences read 29 Dec 2026):
+  - Code: nv-tlabs/kimodo at e1c219c9 (Apache-2.0), with its MotionCorrection extension (Apache-2.0), which compiles against
+    Eigen (MPL-2.0, Debian's `libeigen3-dev`) and pybind11 (BSD); ubaada/kimodo-qwen-adapter at 9d78389a (Apache-2.0).
+  - Weights: `nvidia/Kimodo-SOMA-RP-v1.2` under the **NVIDIA Open Model License** (commercial use allowed; whoever passes the
+    weights on must pass the licence on with the notice "Licensed by NVIDIA Corporation under the NVIDIA Open Model
+    License"; both are put beside the weights on the Volume). The SMPL-X models of Kimodo are research-only and are NOT used.
+    `ubaada/kimodo-qwen3-0.6b-adapter` and `Qwen/Qwen3-Embedding-0.6B`: Apache-2.0. They stand in for the gated Llama text
+    reader, so no Hugging Face token is needed.
+  - Python packages (as PyPI states them): Apache-2.0: accelerate, hf-xet, huggingface-hub, opencv-python-headless (its wheel
+    bundles FFmpeg, LGPL), peft, safetensors, tokenizers, transformers. MIT: annotated-doc, annotated-types, anyio, einops,
+    filelock, h11, hydra-core, markdown-it-py, mdurl, pydantic, pydantic-core, pyyaml, rich, setuptools, triton, typer,
+    typer-slim, typing-inspection, wheel. BSD: antlr4-python3-runtime, fsspec, httpcore, httpx, idna, jinja2, markupsafe,
+    mpmath, networkx, numpy, omegaconf, psutil, pybind11, pygments, scipy, sympy, torch. Other: certifi (MPL-2.0), tqdm
+    (MPL-2.0 and MIT), packaging (Apache-2.0 or BSD-2), regex (Apache-2.0 and CNRI-Python), shellingham (ISC),
+    typing-extensions (PSF-2.0).
+  - NVIDIA proprietary (NVIDIA's licence, installed with torch): the same nvidia-*-cu12 packages as the 3D scan job.
+  - System: base image `python:3.12` (Debian), with git (GPL-2.0), build-essential, cmake (BSD), libgl1 and libglib2.0-0
+    (LGPL) from apt.

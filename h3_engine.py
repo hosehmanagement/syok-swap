@@ -923,6 +923,96 @@ def scan_weights_state(models_dir, now=None, stale=None):
     return "downloading" if fetch_running(models_dir, now, stale, SCAN_FETCH_FLAG) else "missing"
 
 
+# ---------------------------------------------------------------- movement job (sentences -> a person's movement)
+
+# NVIDIA Kimodo (nv-tlabs/kimodo, Apache-2.0) with the nvidia/Kimodo-SOMA-RP-v1.2 weights (NVIDIA Open Model License:
+# commercial use, no country limit; never the SMPL-X model, which is for research only) and a small text reader
+# (Qwen/Qwen3-Embedding-0.6B with ubaada/kimodo-qwen3-0.6b-adapter, both Apache-2.0) in place of the gated Llama one, so no
+# Hugging Face token is needed. The pure logic is in motion_core.py, the graphics-card steps in motion_gpu.py. Size and sha256
+# below are the Hugging Face API's values for the pinned revision, read on 29 Dec 2026; for the small files that have none
+# there the sha256 was computed from the file, after checking it against Hugging Face's own git id. No weights were downloaded.
+
+MOTION_TASK = "motion"                          # meta["task"]; GET /status says "kind": "motion"
+MOTION_ENGINE = "kimodo"
+MOTION_FETCH_FLAG = ".h3-motion-fetch-started"  # in the models Volume root while h3_app.fetch_motion_models runs
+MOTION_FOLDER = "motion"                        # on the models Volume; one folder per repository inside it
+MOTION_MODEL = "kimodo-soma-rp-v1.2"            # what GET /status reports as a movement job's model
+MOTION_MODEL_LABEL = "Kimodo"
+MOTION_CAP_MINUTES = 10                         # h3_app.MOTION_MINUTES: the hard cap on the paid run
+MOTION_FILE, MOTION_SUMMARY = "motion.json", "motion_summary.json"
+MOTION_STUCK_MESSAGE = ("The movement stopped without finishing (Modal's time limit, a restart, or no credit left). Send it "
+                        "again to make a new one.")
+# The one notice NVIDIA's licence asks for, written beside the weights (with its LICENSE file).
+MOTION_NOTICE = "Licensed by NVIDIA Corporation under the NVIDIA Open Model License"
+MOTION_KIMODO_REPO, MOTION_KIMODO_REVISION = "nvidia/Kimodo-SOMA-RP-v1.2", "0e3c89024d896064b6851201373f7834784a386b"
+_MOTION_KIMODO = [
+    ("Kimodo-SOMA-RP-v1.2", "config.yaml", 675, "82f1e9f44d0df517d8ebde03d2e9396fd0bf372360714757901c1d97a2626599"),
+    ("Kimodo-SOMA-RP-v1.2", "LICENSE", 10229, "11ccdcb47db87ac30b63765b5e5154403026c4fbb52c19919d99d912ec454e19"),
+    ("Kimodo-SOMA-RP-v1.2", "model.safetensors", 1133177724, "fdcef624140a12c0a4840192ce0b75cafb4e73228a893da3864b4a990d3e919e"),
+    ("Kimodo-SOMA-RP-v1.2", "stats/motion/body/mean.npy", 3040, "d42f35f8bb7ef52fdec66ae29c5cf590bd038f4f1aabd2d560d1d0f78663ed6f"),
+    ("Kimodo-SOMA-RP-v1.2", "stats/motion/body/std.npy", 3040, "965bbad497726ef4e6c46b519827e2cbcb29f974214b25718d20a725b82279ed"),
+    ("Kimodo-SOMA-RP-v1.2", "stats/motion/global_root/mean.npy", 168, "6c110980f9a0386e57a8c186f8eac7f55dc05bade92f44c4b391450ada598da1"),
+    ("Kimodo-SOMA-RP-v1.2", "stats/motion/global_root/std.npy", 168, "fb15aeed7143f5f0754611f0acf5fa5f55d1f6492a49c23e490fc62f7bf11fb0"),
+    ("Kimodo-SOMA-RP-v1.2", "stats/motion/local_root/mean.npy", 160, "4c36e8e33d6d51e6c8206ac796a52b7b3a4da7f0dc49ebdbb4f130178e3e9d31"),
+    ("Kimodo-SOMA-RP-v1.2", "stats/motion/local_root/std.npy", 160, "5f57b41f51ced7832cffa81702f6e04d8694e16475c184baec6c8be0e98c8dba"),
+]
+MOTION_ADAPTER_REPO, MOTION_ADAPTER_REVISION = "ubaada/kimodo-qwen3-0.6b-adapter", "96a6b9eb31a396d2c3600e874cada0a82a0ea94d"
+_MOTION_ADAPTER = [
+    ("kimodo-qwen3-0.6b-adapter", "config.json", 582, "8f4e78460bf10faad5ae709091c104a4aa94c3df405d290cba3563e4081808c6"),
+    ("kimodo-qwen3-0.6b-adapter", "adapter.safetensors", 69815960, "f629c5ce870ee4ab36db9b9351abe981495c73ca71982a77dcdfa95b59ff6bf2"),
+]
+MOTION_READER_REPO, MOTION_READER_REVISION = "Qwen/Qwen3-Embedding-0.6B", "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+_MOTION_READER = [
+    ("Qwen3-Embedding-0.6B", "config.json", 727, "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9"),
+    ("Qwen3-Embedding-0.6B", "model.safetensors", 1191586416, "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd"),
+    ("Qwen3-Embedding-0.6B", "tokenizer.json", 11423705, "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"),
+    ("Qwen3-Embedding-0.6B", "tokenizer_config.json", 9706, "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"),
+    ("Qwen3-Embedding-0.6B", "vocab.json", 2776833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
+    ("Qwen3-Embedding-0.6B", "merges.txt", 1671853, "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"),
+]
+_MOTION = [(repo, rev, row) for repo, rev, rows in ((MOTION_KIMODO_REPO, MOTION_KIMODO_REVISION, _MOTION_KIMODO),
+                                                   (MOTION_ADAPTER_REPO, MOTION_ADAPTER_REVISION, _MOTION_ADAPTER),
+                                                   (MOTION_READER_REPO, MOTION_READER_REVISION, _MOTION_READER))
+           for row in rows]
+MOTION_REPOS = (MOTION_KIMODO_REPO, MOTION_ADAPTER_REPO, MOTION_READER_REPO)
+MOTION_MODEL_FILES = [{"folder": f"{MOTION_FOLDER}/{d}", "file": f, "for": ("motion",)} for _, _, (d, f, _, _) in _MOTION]
+MOTION_MODEL_SOURCES = {f"{d}/{f}": {"repo_id": repo, "path_in_repo": f, "revision": rev, "size": n, "sha256": h}
+                        for repo, rev, (d, f, n, h) in _MOTION}
+MOTION_TOTAL_BYTES = sum(s["size"] for s in MOTION_MODEL_SOURCES.values())
+
+
+def check_motion_repo(repo_id):
+    """The only weights repositories a movement may use."""
+    if repo_id not in MOTION_REPOS:
+        raise ValueError(f"{repo_id!r} is not allowed for movements: only {', '.join(MOTION_REPOS)}.")
+    return repo_id
+
+
+def motion_downloads():
+    """[(file entry, source)] of the movement job's weights, from the allowed repositories at pinned revisions."""
+    out = []
+    for m in MOTION_MODEL_FILES:
+        s = MOTION_MODEL_SOURCES.get(f"{m['folder'].split('/', 1)[1]}/{m['file']}") or {}
+        check_motion_repo(s.get("repo_id"))
+        if not (s.get("revision") and s.get("size") and s.get("sha256")):
+            raise ValueError(f"{m['file']}: a movement source needs a pinned revision, size and sha256.")
+        out.append((m, s))
+    return out
+
+
+def motion_missing(models_dir):
+    return [f"{m['folder']}/{m['file']}" for m in MOTION_MODEL_FILES
+            if not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
+
+
+def motion_weights_state(models_dir, now=None, stale=None):
+    """"ready" | "downloading" (the movement fetch holds its start flag) | "missing"."""
+    if not motion_missing(models_dir):
+        return "ready"
+    stale = FETCH_STALE_SECONDS if stale is None else stale
+    return "downloading" if fetch_running(models_dir, now, stale, MOTION_FETCH_FLAG) else "missing"
+
+
 # ---------------------------------------------------------------- new words on a video (TBDub)
 
 # One video of one person + a voice -> the same video with the mouth redrawn to the voice. TBDub, Apache-2.0 code and weights
@@ -1181,8 +1271,14 @@ def is_lips(meta):
     return meta.get("task") == LIPS_TASK
 
 
+def is_motion(meta):
+    return meta.get("task") == MOTION_TASK
+
+
 def refuse_one_shot(meta):
-    """The swap's steps never run on a film, mesh, scan or new-words job."""
+    """The swap's steps never run on a film, mesh, scan, new-words or movement job."""
+    if is_motion(meta):
+        raise JobError("This is a movement job: it has no mask check, swap or Fix faces.", 409)
     if is_lips(meta):
         raise JobError("This is a new-words job: it has no mask check, swap or Fix faces.", 409)
     if is_film(meta):
@@ -1210,6 +1306,16 @@ def is_scan_job(root, job):
     try:
         meta = tsvc.read_meta(d)
         return meta.get("kind") == KIND and is_scan(meta)
+    except Exception:
+        return False
+
+
+def is_motion_job(root, job):
+    """True ONLY for a job whose own meta.json records it as a movement job (like is_mesh_job)."""
+    d = tsvc.job_dir(root, job)
+    try:
+        meta = tsvc.read_meta(d)
+        return meta.get("kind") == KIND and is_motion(meta)
     except Exception:
         return False
 
@@ -1342,6 +1448,66 @@ def scan_result(root, job, wanted=None):
         if (wanted or fmt) == fmt and (d / name).is_file():
             return d / name, fmt
     raise JobError("The swap result is not ready yet.", 409)
+
+
+def new_motion_job(root, settings):
+    """Store the already checked settings (motion_core.normalize) and return the job id. No seed = a random one, so pressing
+    again gives a new take. Nothing runs yet. No country is recorded: a movement has no country limit. The paid run uses the
+    "swap" stage."""
+    job = uuid.uuid4().hex[:16]
+    d = Path(root) / job
+    d.mkdir(parents=True)
+    try:
+        request = {**settings, "seed": _seed(settings["seed"])}
+        tsvc.write_meta(d, {"job": job, "created": time.time(), "kind": KIND, "engine": MOTION_ENGINE, "task": MOTION_TASK,
+                            "request": request, "clips": 1, "check": {"state": "idle"},
+                            "swap": {"state": "idle", "attempts": 0}, "faces": dict(IDLE_FACES)})
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return job
+
+
+def start_motion(root, job):
+    """Queue the paid movement run. One press = one run: only a fresh job can be queued."""
+    d, meta = _h3_meta(root, job)
+    if not is_motion(meta):
+        raise JobError("This is not a movement job.", 409)
+    if meta["swap"].get("state", "idle") != "idle":
+        raise JobError("This movement was already started.", 409)
+    tsvc.set_stage(d, "swap", state="queued", message=None, step="Waiting for a graphics card", attempts=1, resume=False,
+                   started=time.time())
+
+
+def motion_job_inputs(root, job):
+    """The frozen settings of a movement job."""
+    d, meta = _h3_meta(root, job)
+    if not is_motion(meta):
+        raise JobError("This is not a movement job.", 409)
+    return dict(meta["request"])
+
+
+def motion_step(root, job, text):
+    """The plain line GET /status shows while the run is on."""
+    d, _ = _h3_meta(root, job)
+    tsvc.set_stage(d, "swap", step=text)
+
+
+def finish_motion(root, job, data, summary):
+    """Store the result JSON (bytes) and its summary, and mark the run finished."""
+    d, _ = _h3_meta(root, job)
+    (d / MOTION_FILE).write_bytes(data)
+    (d / MOTION_SUMMARY).write_text(json.dumps(summary))
+    tsvc.set_stage(d, "swap", state=DONE["swap"], message=None, step=None)
+
+
+def motion_result(root, job):
+    d, meta = _h3_meta(root, job)
+    if not is_motion(meta):
+        raise JobError("This is not a movement job.", 409)
+    if (meta.get("swap") or {}).get("state") != DONE["swap"] or not (d / MOTION_FILE).is_file():
+        raise JobError("The movement is not ready yet.", 409)
+    return d / MOTION_FILE
 
 
 def new_lips_job(root, video, video_name, audio, audio_name, consent, measure, seed=None):
@@ -1592,6 +1758,8 @@ def _expire_stuck(d, meta, now):
             limit, message = MESH_CAP_MINUTES * 60 + 300, MESH_STUCK_MESSAGE
         if is_scan(meta) and stage == "swap":
             limit, message = SCAN_CAP_MINUTES * 60 + 300, SCAN_STUCK_MESSAGE
+        if is_motion(meta) and stage == "swap":
+            limit, message = MOTION_CAP_MINUTES * 60 + 300, MOTION_STUCK_MESSAGE
         if is_lips(meta) and stage != "faces":
             limit = (LIPS_CAP_MINUTES if stage == "swap" else LIPS_CHECK_MINUTES) * 60 + 300
             message = LIPS_STUCK_MESSAGE
@@ -1604,7 +1772,13 @@ def status(root, job, now=None):
     d, _ = _h3_meta(root, job)
     m = _expire_stuck(d, tsvc.read_meta(d), time.time() if now is None else now)
     extra = {}
-    if is_scan(m):
+    if is_motion(m):
+        kind, model, label = "motion", MOTION_MODEL, MOTION_MODEL_LABEL
+        try:
+            extra["motion"] = json.loads((d / MOTION_SUMMARY).read_text())
+        except (OSError, ValueError):
+            extra["motion"] = None
+    elif is_scan(m):
         kind, model, label = "scan", SCAN_MODEL, SCAN_MODEL_LABEL
         try:
             extra["scan"] = json.loads((d / SCAN_SUMMARY).read_text())
