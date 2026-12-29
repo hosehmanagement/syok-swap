@@ -3,7 +3,7 @@ name: New words image builds, and the face step works
 # the made-up man in fixtures/h3. No graphics card, no Modal, no secrets, no model weights.
 on:
   pull_request:
-    paths: [h3_app.py, lips_core.py, '.github/**']
+    paths: [h3_app.py, lips_core.py, requirements-lips.txt, '.github/**']
   workflow_dispatch:
 permissions:
   contents: read

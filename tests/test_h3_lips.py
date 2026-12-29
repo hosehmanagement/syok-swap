@@ -358,6 +358,9 @@ def test_the_modal_app_checks_the_face_on_a_cpu_and_marks_before_it_finishes():
     assert "gpu" not in fetch and "eng.verify_download(p, s)" in fetch
     web = app[app.index("def web("):].split("\n# ----", 1)[0]
     assert "spawn_lips=lips_check.spawn" in web and "lips_job" not in web          # no request can start the paid step itself
+    pins = [x for x in (ROOT / "requirements-lips.txt").read_text().splitlines() if not x.startswith("#")]
+    assert all(re.fullmatch(r"[a-z0-9._-]+==[0-9][a-z0-9.+]*", x) for x in pins) and "mediapipe==0.10.21" in pins
+    assert "torch==2.9.0+cu128" in pins and not [x for x in pins if x.startswith(("insightface", "ultralytics"))]
     image = app[app.index("\nlips_image = ("):app.index("\nlight = (")]
     assert "{TBDUB_REF}" in image and "sha256sum -c" in image and re.search(r'\nTBDUB_REF = "[0-9a-f]{40}"', app)
     assert app.count('HERE / "lips_core.py"') == app.count('HERE / "h3_engine.py"') == 4    # every image with the engine has it

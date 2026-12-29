@@ -210,8 +210,9 @@ lips_image = (
     modal.Image.debian_slim(python_version="3.10")
     .apt_install("git", "curl", "ffmpeg", "fonts-dejavu-core", "libgl1", "libglib2.0-0", "libegl1", "libgles2")
     .run_commands(f"git clone -q {TBDUB_REPO} {TBDUB} && cd {TBDUB} && git checkout -q {TBDUB_REF}")
-    .run_commands("python -m pip install torch==2.9.0 torchvision==0.24.0 --index-url https://download.pytorch.org/whl/cu128")
-    .run_commands(f"python -m pip install -r {TBDUB}/requirements.txt")
+    .add_local_file(HERE / "requirements-lips.txt", "/opt/syok/requirements-lips.txt", copy=True)
+    .run_commands("python -m pip install --no-deps --only-binary :all: --extra-index-url https://download.pytorch.org/whl/cu128 "
+                  "-r /opt/syok/requirements-lips.txt && python -m pip check")
     .run_commands(f"mkdir -p /opt/face && curl -fsSL {FACE_MODEL_URL} -o {FACE_MODEL} "
                   f"&& echo '{FACE_MODEL_SHA256}  {FACE_MODEL}' | sha256sum -c -")
     # Fail the cheap CPU build, not a paid GPU run, when something does not import or the face finder cannot start.
