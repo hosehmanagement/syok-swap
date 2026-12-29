@@ -24,12 +24,28 @@ def has_foot_cleanup():
         return False
 
 
+def checked(put):
+    """peft puts the adapter's weights into the text reader and only REPORTS names that do not fit; the adapter's code drops that
+    report. A reader without its adapter still answers, with movements that do not fit the words, so that must stop the run."""
+    def put_and_check(model, weights, *args, **kwargs):
+        report = put(model, weights, *args, **kwargs)
+        unused = list(getattr(report, "unexpected_keys", None) or [])
+        empty = [k for k in (getattr(report, "missing_keys", None) or []) if "lora_" in k]
+        if not weights or unused or empty:
+            raise RuntimeError(f"the text reader's adapter does not fit: {len(unused)} unused, {len(empty)} empty, e.g. "
+                               f"{(unused + empty)[:2]}")
+        return report
+    return put_and_check
+
+
 def load(folder):
     """The model with its text reader. `folder` = the "motion" folder of the models Volume."""
     folder = Path(folder)
     os.environ["CHECKPOINT_DIR"] = str(folder)             # kimodo then reads <folder>/<model name>, not Hugging Face
     from kimodo.model.load_model import load_model
-    from kimodo_qwen_encoder import QwenKimodoEncoder
+    import kimodo_qwen_encoder
+    kimodo_qwen_encoder.set_peft_model_state_dict = checked(kimodo_qwen_encoder.set_peft_model_state_dict)
+    QwenKimodoEncoder = kimodo_qwen_encoder.QwenKimodoEncoder
 
     # The adapter names its base model by its Hugging Face id: point a copy of its config at the files on the Volume.
     adapter = Path(tempfile.mkdtemp(prefix="adapter-"))

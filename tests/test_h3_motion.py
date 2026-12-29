@@ -408,3 +408,15 @@ def test_without_a_country_header_no_h3_job_can_be_read_or_deleted(tmp_path):
             res = r.c.request(method, path.format(job), headers=NO_COUNTRY)
             assert res.status_code == 404, (method, path)
         assert (r.root / job).is_dir()
+
+
+def test_an_adapter_that_does_not_fit_stops_the_run():
+    from types import SimpleNamespace as N
+    import motion_gpu
+    ok = N(missing_keys=["model.embed.weight"], unexpected_keys=[])
+    assert motion_gpu.checked(lambda m, w: ok)("model", {"a": 1}) is ok
+    for bad in (N(missing_keys=["layers.0.lora_A.weight"], unexpected_keys=[]), N(missing_keys=[], unexpected_keys=["x"])):
+        with pytest.raises(RuntimeError):
+            motion_gpu.checked(lambda m, w, bad=bad: bad)("model", {"a": 1})
+    with pytest.raises(RuntimeError):
+        motion_gpu.checked(lambda m, w: ok)("model", {})
