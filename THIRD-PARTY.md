@@ -35,6 +35,12 @@
     beside the weights on the Volume. Worldwide and royalty-free, no non-commercial limit; it forbids military or warfare
     uses and the development or use of guns or illegal weapons (and other uses Trade Controls prohibit); whoever passes the
     weights on must pass the licence on and show "Built with DINOv3". **Built with DINOv3.**
+- New words on a video (`lips_core.py`), installed at build or fetch time, not stored here (licences read 29 Dec 2026):
+  - TaoLiveAIGC/TBDub at 19e18e4b, code and weights: Apache-2.0, "software derived from X-Dub and DiffSynth-Studio" (its NOTICE).
+  - Wan2.2 VAE from `KlingTeam/X-Dub`: Apache-2.0. `facebook/hubert-large-ll60k`: Apache-2.0.
+  - MediaPipe 0.10.21 (Apache-2.0) and Google's `face_landmarker.task`, downloaded from Google when the image is built. The
+    model file's own licence card has not been read. InsightFace is not used.
+  - DejaVu Sans Bold (Bitstream Vera licence) draws the "AI" mark.
 - 3D scan job (`scan_core.py`, `scan_gpu.py`, image from `requirements-scan.txt`), installed at build or fetch time, not
   stored here (package licences as PyPI states them, read 27 Dec 2026):
   - Code: facebookresearch/map-anything at b9e220cd (Apache-2.0); nerfstudio-project/gsplat at 937e2991 (Apache-2.0, with the

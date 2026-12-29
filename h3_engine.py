@@ -33,6 +33,10 @@ paid run and writes mesh.glb. Its files: picture.png, mesh.glb, graph_swap.json.
 A scan job (meta["task"] == "scan": a zip of photos, or one picture -> a Gaussian splat) uses the "swap" stage for its one
 paid run. Its files: photos/0000.jpg... (deleted when the run succeeds), splat.spz, splat.ply, scan.json.
 
+A new-words job (meta["task"] == "lips": a video of one person and a voice -> the same video with the mouth redrawn, TBDub)
+uses "check" for the face check on a CPU and "swap" for its one paid run, and writes h3.mp4. The person's video and voice are
+deleted as soon as the run ends, well or badly.
+
 A film job (meta["task"] == "film": start picture, optional end picture, one sentence -> a clip) uses the "swap" stage for its
 one paid run and writes h3.mp4; it has no mask check or Fix faces. Its files: start.png, end.png, h3.mp4, graph_swap.json.
 
@@ -58,6 +62,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import lips_core
 import texture_service as tsvc
 from texture_service import JobError
 
@@ -918,6 +923,58 @@ def scan_weights_state(models_dir, now=None, stale=None):
     return "downloading" if fetch_running(models_dir, now, stale, SCAN_FETCH_FLAG) else "missing"
 
 
+# ---------------------------------------------------------------- new words on a video (TBDub)
+
+# One video of one person + a voice -> the same video with the mouth redrawn to the voice. TBDub, Apache-2.0 code and weights
+# (its base X-Dub and the speech model HuBERT too); see lips_core.py. No country limit: no MiniMax H3 file is used.
+LIPS_TASK = "lips"                              # meta["task"]; GET /status says "kind": "lips"
+LIPS_FETCH_FLAG = ".h3-lips-fetch-started"
+LIPS_FOLDER = "tbdub"                           # on the models Volume; laid out as TBDub's --checkpoint-dir
+LIPS_MODEL, LIPS_MODEL_LABEL = "tbdub-student", "TBDub"
+_TBDUB = ("TaoLiveAIGC/TBDub", "b1ac43698859d35bca475301834be9d6133472e2")
+_XDUB = ("KlingTeam/X-Dub", "c84e9612b7c1160f06ea609882e12efd83cacbbe")
+_HUBERT = ("facebook/hubert-large-ll60k", "ff022d095678a2995f3c49bab18a96a9e553f782")
+_HUBERT_DIR = LIPS_FOLDER + "/hubert-large-ll60k"
+LIPS_REPOS = (_TBDUB[0], _XDUB[0], _HUBERT[0])
+LIPS_FILES = [{"folder": folder, "file": f, "repo_id": repo[0], "revision": repo[1], "path_in_repo": f, "size": n, "sha256": h}
+              for folder, repo, f, n, h in (
+    (LIPS_FOLDER, _TBDUB, "config.json", 1855, "6d4cab684c9173ac024d0e5a26c05d555fc819521ddb43beae83e8c6efdf499e"),
+    (LIPS_FOLDER, _TBDUB, "null_prompt_emb.pt", 4195524, "57d6955bbb65afb6f013189edc7db55dd4f55a9964d8d5fc2c77524147386cb1"),
+    (LIPS_FOLDER, _TBDUB, "tbdub_student.safetensors", 12591523048,
+     "4e86900f9744b3650bfe58451ae89b3afba758233a3edf5947516268c1ea11e6"),
+    (LIPS_FOLDER, _XDUB, "Wan2.2_VAE.safetensors", 1409401152,
+     "0e913a2ca571c75fcb63385a8edadcca73454af5842596cb1ad11e4142590996"),
+    (_HUBERT_DIR, _HUBERT, "config.json", 1600, "52e48f7f44bf7f1be327cc3e82368681acf0cc8c5538d757eae9e6685bfe2b16"),
+    (_HUBERT_DIR, _HUBERT, "preprocessor_config.json", 212,
+     "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"),
+    (_HUBERT_DIR, _HUBERT, "pytorch_model.bin", 1261920069,
+     "45a299050945479a68cffe2ab7a63fd08931718ba18f05a42dbb86a5164178e0"))]
+LIPS_CHECK_MINUTES = 10                         # h3_app: the face check, on a CPU
+LIPS_CAP_MINUTES = 20                           # h3_app.LIPS_MINUTES: the hard cap on the paid run
+LIPS_STUCK_MESSAGE = ("The video stopped without finishing (Modal's time limit, a restart, or no credit left). Press again to "
+                      "make a new one.")
+
+
+def lips_downloads():
+    """The files of this job, only from the three allowed repositories, each with a pinned revision, size and sha256."""
+    for s in LIPS_FILES:
+        if s["repo_id"] not in LIPS_REPOS or not (s["revision"] and s["size"] and s["sha256"]):
+            raise ValueError(f"{s['file']}: not an allowed, pinned source.")
+    return list(LIPS_FILES)
+
+
+def lips_missing(models_dir):
+    return [f"{m['folder']}/{m['file']}" for m in LIPS_FILES if not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
+
+
+def lips_weights_state(models_dir, now=None, stale=None):
+    """"ready" | "downloading" (this job's own fetch holds its start flag) | "missing"."""
+    if not lips_missing(models_dir):
+        return "ready"
+    stale = FETCH_STALE_SECONDS if stale is None else stale
+    return "downloading" if fetch_running(models_dir, now, stale, LIPS_FETCH_FLAG) else "missing"
+
+
 # ---------------------------------------------------------------- mesh quality, and redoing the reduction on a CPU
 
 MESH_KEEP_FILE = "pre_reduction.pt"          # comfy_out/keep/ (comfy_nodes/syok_keep): shape and colours before the reduction
@@ -1120,8 +1177,14 @@ def is_scan(meta):
     return meta.get("task") == SCAN_TASK
 
 
+def is_lips(meta):
+    return meta.get("task") == LIPS_TASK
+
+
 def refuse_one_shot(meta):
-    """The swap's steps never run on a film, mesh or scan job."""
+    """The swap's steps never run on a film, mesh, scan or new-words job."""
+    if is_lips(meta):
+        raise JobError("This is a new-words job: it has no mask check, swap or Fix faces.", 409)
     if is_film(meta):
         raise JobError("This is a film clip job: it has no mask check, swap or Fix faces.", 409)
     if is_mesh(meta):
@@ -1147,6 +1210,16 @@ def is_scan_job(root, job):
     try:
         meta = tsvc.read_meta(d)
         return meta.get("kind") == KIND and is_scan(meta)
+    except Exception:
+        return False
+
+
+def is_lips_job(root, job):
+    """True ONLY for a job whose own meta.json records it as a new-words job (like is_mesh_job)."""
+    d = tsvc.job_dir(root, job)
+    try:
+        meta = tsvc.read_meta(d)
+        return meta.get("kind") == KIND and is_lips(meta)
     except Exception:
         return False
 
@@ -1269,6 +1342,80 @@ def scan_result(root, job, wanted=None):
         if (wanted or fmt) == fmt and (d / name).is_file():
             return d / name, fmt
     raise JobError("The swap result is not ready yet.", 409)
+
+
+def new_lips_job(root, video, video_name, audio, audio_name, consent, measure, seed=None):
+    """Store one video and one voice and freeze the settings; returns the job id. Nothing runs yet, and nothing stays stored
+    when anything is refused. `measure(path)` = lips_core.measure."""
+    if consent != "yes":
+        raise JobError(lips_core.CONSENT_ERROR)
+    s = {"seed": _seed(seed)}
+    vext = lips_core.extension(video_name, lips_core.VIDEO_EXTS, "video")
+    aext = lips_core.extension(audio_name, lips_core.AUDIO_EXTS, "voice")
+    if not video or not audio:
+        raise JobError("Send a video and a voice.")
+    if len(video) > lips_core.MAX_VIDEO_BYTES or len(audio) > lips_core.MAX_AUDIO_BYTES:
+        raise JobError("That upload is too big: 60 MB for the video, 20 MB for the voice.", 413)
+    job = uuid.uuid4().hex[:16]
+    d = Path(root) / job
+    d.mkdir(parents=True)
+    try:
+        (d / ("in_video" + vext)).write_bytes(video)
+        (d / ("in_voice" + aext)).write_bytes(audio)
+        try:
+            seen, heard = measure(d / ("in_video" + vext)), measure(d / ("in_voice" + aext))
+        except Exception:
+            raise JobError("The video or the voice could not be read. Record it again.")
+        s.update(seconds=lips_core.check_media(seen, heard), video_seconds=round(float(seen["duration"]), 2),
+                 video="in_video" + vext, voice="in_voice" + aext)
+        tsvc.write_meta(d, {"job": job, "created": time.time(), "kind": KIND, "engine": "tbdub", "task": LIPS_TASK,
+                            "consent": "yes", "request": s, "clips": 1, "check": {"state": "idle"},
+                            "swap": {"state": "idle", "attempts": 0}, "faces": dict(IDLE_FACES)})
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return job
+
+
+def start_lips(root, job):
+    """Queue the face check (CPU). One press = one run: only a fresh job can be queued. The paid step is queued by
+    lips_face_ok, never by a request."""
+    d, meta = _h3_meta(root, job)
+    if not is_lips(meta):
+        raise JobError("This is not a new-words job.", 409)
+    if meta["check"].get("state", "idle") != "idle" or meta["swap"].get("state", "idle") != "idle":
+        raise JobError("This video was already started.", 409)
+    tsvc.set_stage(d, "check", state="queued", message=None, started=time.time())
+
+
+def lips_job_inputs(root, job):
+    """(job folder, settings) of a new-words job."""
+    d, meta = _h3_meta(root, job)
+    if not is_lips(meta):
+        raise JobError("This is not a new-words job.", 409)
+    return d, dict(meta["request"])
+
+
+def lips_face_ok(root, job, verdict):
+    """The face is good: remember what was measured and queue the paid step."""
+    d, _ = lips_job_inputs(root, job)
+    tsvc.set_stage(d, "check", state=DONE["check"], message=None, face=verdict)
+    tsvc.set_stage(d, "swap", state="queued", message=None, attempts=1, resume=False, started=time.time())
+
+
+def lips_no_face(root, job, message):
+    """Refused before any graphics card: both steps say why, and the uploads are deleted."""
+    fail(root, job, "check", message)
+    fail(root, job, "swap", message)
+    lips_clean(root, job)
+
+
+def lips_clean(root, job):
+    """Everything but the result and the record goes: the person's own video and voice are not kept."""
+    d, _ = _h3_meta(root, job)
+    for p in d.iterdir():
+        if p.name.startswith(("in_", "lips_")):
+            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
 
 def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=None):
@@ -1445,6 +1592,9 @@ def _expire_stuck(d, meta, now):
             limit, message = MESH_CAP_MINUTES * 60 + 300, MESH_STUCK_MESSAGE
         if is_scan(meta) and stage == "swap":
             limit, message = SCAN_CAP_MINUTES * 60 + 300, SCAN_STUCK_MESSAGE
+        if is_lips(meta) and stage != "faces":
+            limit = (LIPS_CAP_MINUTES if stage == "swap" else LIPS_CHECK_MINUTES) * 60 + 300
+            message = LIPS_STUCK_MESSAGE
         if st.get("state") in active and now - (st.get("at") or meta["created"]) > limit:
             meta = tsvc.set_stage(d, stage, state="error", message=message)
     return meta
@@ -1460,6 +1610,8 @@ def status(root, job, now=None):
             extra["scan"] = json.loads((d / SCAN_SUMMARY).read_text())
         except (OSError, ValueError):
             extra["scan"] = None
+    elif is_lips(m):
+        kind, model, label = "lips", LIPS_MODEL, LIPS_MODEL_LABEL
     elif is_mesh(m):
         kind, model, label = "mesh", MESH_MODEL, MESH_MODEL_LABEL
     elif is_film(m):

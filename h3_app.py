@@ -24,6 +24,10 @@ type. `fetch` downloads its files too (--no-mesh to skip them).
 (facebook/map-anything-apache) and gsplat, in its OWN image (scan_image; the ComfyUI image is not used). `fetch` downloads
 its weights too (--no-scan to skip them).
 
+New words on a video (POST /lips -> lips_check on a CPU, then lips_job): a video of one person and a voice -> the same video
+with the mouth redrawn to the voice, by TBDub (Apache-2.0) in its OWN image (lips_image). `fetch` downloads its weights too
+(about 15 GB, --no-lips to skip them); POST /lips also starts that download when they are missing.
+
 Settings chosen at deploy/run time through environment variables (read where `modal deploy` / `modal run` runs):
     SYOK_H3_GPU          GPU for the swap (default "L40S"; openjutsu was only tested on a 16 GB RTX 4060 Ti + 64 GB RAM)
     SYOK_H3_CHECK_GPU    GPU for the mask check (default "L4")
@@ -32,6 +36,7 @@ Settings chosen at deploy/run time through environment variables (read where `mo
     SYOK_H3_FILM_MINUTES   hard cap on one film clip run (default 60)
     SYOK_H3_MESH_MINUTES   hard cap on one 3D model run (default 45)
     SYOK_H3_SCAN_GPU     GPU for 3D scans (default: the swap's GPU, L40S). The hard cap on one scan run is 45 minutes, fixed.
+    SYOK_H3_LIPS_GPU     GPU for new words on a video (default: the swap's GPU, L40S; about 28 GB are used)
     SYOK_H3_REGION       optional Modal region(s), comma separated, e.g. "ap" or "ap-southeast". Unset = no pin (Modal picks).
                          Modal bills a region pin at 1.15x (broad, e.g. "ap") or 1.75x (narrow, e.g. "ap-southeast") of the
                          base price, and whether the user's Modal plan may pin a region at all is NOT verified: see docs/H3.md.
@@ -116,6 +121,17 @@ SCAN_MINUTES = 45                                                    # hard cap 
 MAPANYTHING_REF = "b9e220cd778b8559e8a868a553bc6890e684ae94"         # facebookresearch/map-anything, Apache-2.0
 GSPLAT_REF = "937e29912570c372bed6747a5c9bf85fed877bae"              # nerfstudio-project/gsplat v1.5.3, Apache-2.0
 DINOV2_REF = "b8931f7bf91576930313be2c6d6af376033b35f0"              # facebookresearch/dinov2 BEFORE its non-commercial
+
+GPU_LIPS = os.environ.get("SYOK_H3_LIPS_GPU", GPU_SWAP)
+LIPS_MINUTES = 20                                                    # hard cap on one new-words run (not measured yet)
+TBDUB_REPO = "https://github.com/TaoLiveAIGC/TBDub.git"
+TBDUB_REF = "19e18e4ba8e2a19e6716cb38110ee2de1dae9bb3"               # 12 Sep 2026 (V1.1), Apache-2.0
+FACE_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/"
+                  "face_landmarker.task")                            # Google MediaPipe; the address TBDub's own guide gives
+FACE_MODEL_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+TBDUB = "/opt/tbdub"
+FACE_MODEL = "/opt/face/face_landmarker.task"
+MARK_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 #                                                                      Cell-DINO / XRay-DINO files (cd6f305, a73aeb7)
 
 # ComfyUI's own nodes and the repository's two keep/load nodes; --disable-metadata keeps the graph out of the .glb
@@ -152,6 +168,7 @@ image = (
                   "! grep -q 'IMPORT FAILED' /tmp/qt.log")
     .add_local_file(HERE / "comfy_extra_models.yaml", EXTRA_MODEL_PATHS)           # models/ultralytics (Fix faces)
     .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
+    .add_local_file(HERE / "lips_core.py", "/opt/syok/lips_core.py")
     .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")     # job folder + meta.json helpers
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")   # imported by texture_service
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")                     # probe() (ffprobe)
@@ -181,8 +198,30 @@ scan_image = (
                   "from mapanything.models import MapAnything; import torch; "
                   "torch.hub.load(\"/opt/dinov2\", \"dinov2_vits14\", source=\"local\", pretrained=False)'")
     .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
+    .add_local_file(HERE / "lips_core.py", "/opt/syok/lips_core.py")
     .add_local_file(HERE / "scan_core.py", "/opt/syok/scan_core.py")
     .add_local_file(HERE / "scan_gpu.py", "/opt/syok/scan_gpu.py")
+    .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")
+    .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
+    .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
+)
+# New words on a video: TBDub as its authors run it (Python 3.10, torch 2.9.0 for CUDA 12.8, their pinned requirements).
+lips_image = (
+    modal.Image.debian_slim(python_version="3.10")
+    .apt_install("git", "curl", "ffmpeg", "fonts-dejavu-core", "libgl1", "libglib2.0-0", "libegl1", "libgles2")
+    .run_commands(f"git clone -q {TBDUB_REPO} {TBDUB} && cd {TBDUB} && git checkout -q {TBDUB_REF}")
+    .run_commands("python -m pip install torch==2.9.0 torchvision==0.24.0 --index-url https://download.pytorch.org/whl/cu128")
+    .run_commands(f"python -m pip install -r {TBDUB}/requirements.txt")
+    .run_commands(f"mkdir -p /opt/face && curl -fsSL {FACE_MODEL_URL} -o {FACE_MODEL} "
+                  f"&& echo '{FACE_MODEL_SHA256}  {FACE_MODEL}' | sha256sum -c -")
+    # Fail the cheap CPU build, not a paid GPU run, when something does not import or the face finder cannot start.
+    .run_commands(f"cd {TBDUB} && python inference.py --help > /dev/null && python -c \"import mediapipe as mp; "
+                  "from mediapipe.tasks import python as p; from mediapipe.tasks.python import vision as v; "
+                  "v.FaceLandmarker.create_from_options(v.FaceLandmarkerOptions(base_options=p.BaseOptions("
+                  f"model_asset_path='{FACE_MODEL}'), num_faces=1)).close(); "
+                  "mp.solutions.face_detection.FaceDetection(model_selection=1).close()\"")
+    .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
+    .add_local_file(HERE / "lips_core.py", "/opt/syok/lips_core.py")
     .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
@@ -193,6 +232,7 @@ light = (
     .pip_install("numpy<2", "opencv-python-headless<5", "huggingface_hub[hf_transfer]", "fastapi[standard]", "pillow")
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
     .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
+    .add_local_file(HERE / "lips_core.py", "/opt/syok/lips_core.py")
     .add_local_file(HERE / "h3_api.py", "/opt/syok/h3_api.py")                       # the web endpoint (web() below)
     .add_local_file(HERE / "h3_territory.py", "/opt/syok/h3_territory.py")           # the licence territory gate
     .add_local_file(HERE / "scan_core.py", "/opt/syok/scan_core.py")                 # POST /scan's upload checks
@@ -485,6 +525,84 @@ def scan_job(job: str):
     return eng.status(JOBS, job)
 
 
+def _run(cmd, cwd=None, minutes=5):
+    """A program whose text goes to the Modal log only, never to the person."""
+    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=minutes * 60)
+    print(r.stdout[-6000:])
+    return r.returncode
+
+
+@app.function(image=lips_image, cpu=4, memory=16384, volumes={JOBS: jobs}, timeout=10 * 60, max_containers=2)
+def lips_check(job: str):
+    """New words, step 1, no graphics card: make the video and voice ready and look at the face. Only a good face goes on to
+    the paid step, which is started from here."""
+    eng = _eng()
+    import lips_core as lc
+    jobs.reload()
+    eng.begin(JOBS, job, "check")
+    jobs.commit()
+    try:
+        d, s = eng.lips_job_inputs(JOBS, job)
+        for cmd in (lc.video_command(d / s["video"], d / lc.SOURCE, s["seconds"]), lc.voice_command(d / s["voice"], d / lc.VOICE)):
+            if _run(cmd):
+                raise lc.JobError("The video or the voice could not be read. Record it again.")
+        code = _run(lc.program(d, f"{MODELS}/{eng.LIPS_FOLDER}", FACE_MODEL, s["seed"], face_only=True), cwd=TBDUB, minutes=8)
+        verdict = lc.face_verdict(lc.read_report(d / lc.REPORT))
+        if code or not (d / lc.CACHE).is_file():
+            raise lc.JobError(lc.NO_FACE)
+        eng.lips_face_ok(JOBS, job, verdict)
+        jobs.commit()
+    except Exception as e:
+        eng.lips_no_face(JOBS, job, str(e) if isinstance(e, lc.JobError) else "The video could not be made ready. Send it again.")
+        jobs.commit()
+        if isinstance(e, lc.JobError):
+            return eng.status(JOBS, job)
+        raise
+    try:
+        lips_job.spawn(job)
+    except Exception:
+        eng.fail(JOBS, job, "swap", "The video could not start: nothing was made. Send it again.")
+        eng.lips_clean(JOBS, job)
+        jobs.commit()
+        raise
+    return eng.status(JOBS, job)
+
+
+@app.function(image=lips_image, gpu=GPU_LIPS, region=REGION, memory=49152, volumes={MODELS: models, JOBS: jobs},
+              timeout=LIPS_MINUTES * 60, max_containers=1, scaledown_window=GPU_IDLE_SECONDS)
+def lips_job(job: str):
+    """New words, step 2, the paid run: one press = one run. The result carries the "AI" mark before it can be fetched."""
+    eng = _eng()
+    import lips_core as lc
+    os.environ["HF_HUB_OFFLINE"] = os.environ["TRANSFORMERS_OFFLINE"] = "1"      # no other weights, whatever a library tries
+    started = time.time()
+    jobs.reload()
+    models.reload()
+    eng.begin(JOBS, job, "swap")
+    jobs.commit()
+    try:
+        missing = eng.lips_missing(MODELS)
+        if missing:
+            raise lc.JobError("Model files are missing on your Modal account. Send the video again to fetch them.")
+        d, s = eng.lips_job_inputs(JOBS, job)
+        code = _run(lc.program(d, f"{MODELS}/{eng.LIPS_FOLDER}", FACE_MODEL, s["seed"], face_only=False), cwd=TBDUB,
+                    minutes=LIPS_MINUTES - 2)
+        if code or not lc.raw_result(d).is_file():
+            raise RuntimeError("TBDub made no video")
+        marked = Path("/tmp") / f"{job}.mp4"
+        if _run(lc.mark_command(lc.raw_result(d), marked, MARK_FONT)):
+            raise RuntimeError("the AI mark could not be put on the video")    # an unmarked video is never a result
+        eng.finish(JOBS, job, "swap", marked)
+        eng.tsvc.set_stage(d, "swap", seconds=round(time.time() - started))
+    except Exception as e:
+        eng.fail(JOBS, job, "swap", str(e) if isinstance(e, lc.JobError) else "The video could not be made. Send it again to try once more.")
+        raise
+    finally:
+        eng.lips_clean(JOBS, job)
+        jobs.commit()
+    return eng.status(JOBS, job)
+
+
 @app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
 def fetch_models(sources: dict, hybrids: list = None):
     """Download each model file straight into the models Volume (huggingface_hub, inside Modal; nothing on any PC).
@@ -631,6 +749,38 @@ def fetch_scan_models():
     return got
 
 
+@app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
+def fetch_lips_models():
+    """Download the new-words weights (about 15 GB) if they are not on the Volume yet (CPU only): pinned revisions, sizes and
+    sha256 checked."""
+    eng = _eng()
+    from huggingface_hub import hf_hub_download
+    models.reload()
+    flag = Path(MODELS) / eng.LIPS_FETCH_FLAG
+    flag.write_text(str(time.time()))
+    models.commit()
+    tmp = Path(MODELS) / ".partial-lips"             # its own folder: the other fetches remove theirs when they end
+    got = []
+    try:
+        for s in eng.lips_downloads():
+            dest = Path(MODELS) / s["folder"] / s["file"]
+            if dest.is_file():
+                got.append(f"{s['folder']}/{s['file']} (already there)")
+                continue
+            p = Path(hf_hub_download(s["repo_id"], s["path_in_repo"], revision=s["revision"],
+                                     local_dir=str(tmp / s["repo_id"].replace("/", "--"))))
+            eng.verify_download(p, s)                # wrong size or sha256: the file is deleted and the fetch fails
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), dest)
+            models.commit()
+            got.append(f"{s['folder']}/{s['file']} (size and sha256 checked)")
+        shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        flag.unlink(missing_ok=True)
+        models.commit()
+    return got
+
+
 @app.function(image=light, volumes={MODELS: models}, cpu=2, timeout=1800)
 def model_sizes(sha: bool = False):
     """Size of every expected model file on the Volume (bytes), the hybrids and film files included, so a short or missing download is
@@ -760,19 +910,23 @@ def web():
                                mesh_weights_state=lambda: eng.mesh_weights_state(MODELS),
                                spawn_mesh_weights=fetch_mesh_models.spawn, spawn_scan=scan_job.spawn,
                                scan_weights_state=lambda: eng.scan_weights_state(MODELS),
-                               spawn_scan_weights=fetch_scan_models.spawn)
+                               spawn_scan_weights=fetch_scan_models.spawn, spawn_lips=lips_check.spawn,
+                               lips_weights_state=lambda: eng.lips_weights_state(MODELS),
+                               spawn_lips_weights=fetch_lips_models.spawn)
 
 
 # ---------------------------------------------------------------- local entry points
 
 @app.local_entrypoint()
-def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True, mesh: bool = True, scan: bool = True):
+def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True, mesh: bool = True, scan: bool = True,
+          lips: bool = True):
     """--sources (optional): a JSON file {file: {"repo_id": "owner/name", "path_in_repo": "...", "revision": "..."}} that
     overrides the verified sources built into h3_engine.MODEL_SOURCES. Without it the built-in sources are used.
     --models: the hybrid H3 models to fetch too (comma separated; "" = none). Default: both hybrids (about 42 GB).
     --film (default) / --no-film: the film clip files too (about 23 GB).
     --mesh (default) / --no-mesh: the 3D model files too (about 9 GB).
-    --scan (default) / --no-scan: the 3D scan weights too (about 5 GB)."""
+    --scan (default) / --no-scan: the 3D scan weights too (about 5 GB).
+    --lips (default) / --no-lips: the new-words weights too (about 15 GB)."""
     override = json.loads(Path(sources).read_text()) if sources else {}
     chosen = [m.strip() for m in models.split(",") if m.strip()]
     print("\n".join(fetch_models.remote(override, chosen)))
@@ -782,6 +936,8 @@ def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool =
         print("\n".join(fetch_mesh_models.remote()))
     if scan:
         print("\n".join(fetch_scan_models.remote()))
+    if lips:
+        print("\n".join(fetch_lips_models.remote()))
 
 
 @app.local_entrypoint()
