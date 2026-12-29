@@ -16,6 +16,10 @@ on:
         type: choice
         options: ["farmer", "wagon wolf", "boar wagon farmer", "stroller typewriter"]
         default: "farmer"
+      starters:
+        description: "Or gallery starters: names from .github/3d-starters/pictures.txt, 14 at most (they replace the choice above)"
+        type: string
+        default: ""
       account:
         description: "Which of my Modal accounts pays (second = the one with free credit left)"
         type: choice
@@ -44,9 +48,30 @@ jobs:
           repository: syok-labs/syok-3d-studio
           ref: 0100c5ab3595a4725ceeb40fcbba181ed520facd
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: this
+          sparse-checkout: .github/3d-starters
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install modal==1.7.1 numpy==2.5.5 scipy==1.18.1 pillow==13.0.0
+      - name: The gallery starters asked for (only names on the list, checked by sha256)
+        if: ${{ inputs.starters != '' }}
+        env:
+          STARTERS: ${{ inputs.starters }}
+        run: |
+          mkdir -p out
+          [[ "$STARTERS" =~ ^[a-z0-9\ -]+$ ]] || { echo "Only names from the list."; exit 1; }
+          read -ra names <<< "$STARTERS"
+          test "${#names[@]}" -ge 1 && test "${#names[@]}" -le 14 && test "$(printf '%s\n' "${names[@]}" | sort -u | wc -l)" = "${#names[@]}" || { echo "1 to 14 different names."; exit 1; }
+          for name in "${names[@]}"; do
+            line=$(awk -v n="$name" '$1 == n' "$GITHUB_WORKSPACE/this/.github/3d-starters/pictures.txt")
+            test -n "$line" || { echo "$name is not on the list."; exit 1; }
+            read -r _ sha url <<< "$line"
+            curl -fsSL -o "out/$name.webp" "$url"
+            echo "$sha  out/$name.webp" | sha256sum -c
+          done
       - name: Free - the owner approves this run in the browser (second account; waits up to 20 minutes)
         if: ${{ inputs.account == 'second' }}
         env:
@@ -100,6 +125,7 @@ jobs:
           print("The keys work.")
           PY
       - name: The five test pictures (Microsoft's own TRELLIS.2 examples, MIT; checked by sha256)
+        if: ${{ inputs.starters == '' }}
         run: |
           mkdir -p out
           while read -r name file sha; do
@@ -131,7 +157,7 @@ jobs:
       - name: PAID - make one model from each picture (each run stops itself after 600 seconds; one that fails does not stop the others)
         if: ${{ inputs.paid_test }}
         env:
-          PICTURES: ${{ inputs.pictures }}
+          PICTURES: ${{ inputs.starters || inputs.pictures }}
         run: |
           bad=0
           for name in $PICTURES; do
