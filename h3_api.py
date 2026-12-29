@@ -60,7 +60,12 @@ territory tick on this route):
     (application/octet-stream, syok-scan-{job}.spz, header X-Scan-Format: spz; ?format=ply gives the .ply) and DELETE /job.
     /health gains "scan".
 
-SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh or scan job is
+NEW WORDS ON A VIDEO (TBDub, no country limit): POST /lips, multipart video (one person), audio (the new words) and
+    consent=yes, optional seed -> {"job", "state": "queued", "estimate"}. The face is checked on a CPU first; the PAID run
+    starts by itself only when the face is good. GET /status says "kind": "lips"; /result is an .mp4 that carries the "AI"
+    mark, with the header X-Syok-Kind: lips. /health gains "lips".
+
+SAFETY RULE (GET /status, /mask, /result, /faces and DELETE /job): a job whose own meta.json says it is a mesh, scan or lips job is
 served without the country header. A MiniMax H3 swap or film job is NOT: without the header it is 404 "Unknown job." (the
 Syok router's mesh and scan routes send no header, and they must find no H3 job), and with a blocked or malformed one it is
 451. POST /swap, /film, /generate, /fixfaces and /setup keep their territory gate, /mesh can only ever make a mesh job and
@@ -74,6 +79,7 @@ from pathlib import Path
 
 import h3_engine as h3
 import h3_territory as terr
+import lips_core
 import scan_core
 import texture_service as tsvc
 
@@ -144,7 +150,23 @@ def scan_estimate(request):
             "basis": SCAN_ESTIMATE_BASIS}
 
 
+LIPS_UNAVAILABLE = "New words on a video is not set up on this engine."
+LIPS_DOWNLOADING = ("The files for new words on a video (about 15 GB) are not on your Modal account yet. They are downloading "
+                    "(CPU only, no GPU). Try again in about half an hour.")
+LIPS_TOO_BIG = "That upload is too big: 60 MB for the video, 20 MB for the voice."
+LIPS_ESTIMATE_BASIS = ("Not measured on your Modal yet. Its authors made 15 seconds of video in about 63 seconds on a similar "
+                       "card, without the time the card needs to start. Modal bills the exact amount to your own account.")
+KIND_HEADER = "X-Syok-Kind"
+
+
+def lips_estimate(request):
+    return {"approx": True, "clips": 1, "seconds": request["seconds"], "limit_minutes": h3.LIPS_CAP_MINUTES,
+            "check_minutes": None, "swap_minutes": None, "basis": LIPS_ESTIMATE_BASIS}
+
+
 def job_estimate(st):
+    if st["kind"] == "lips":
+        return lips_estimate(st["request"])
     if st["kind"] == "scan":
         return scan_estimate(st["request"])
     if st["kind"] == "mesh":
@@ -195,7 +217,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
                  after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None,
                  model_weights_state=None, spawn_model_weights=None, spawn_film=None, film_weights_state=None,
                  spawn_film_weights=None, spawn_mesh=None, mesh_weights_state=None, spawn_mesh_weights=None, spawn_scan=None,
-                 scan_weights_state=None, spawn_scan_weights=None):
+                 scan_weights_state=None, spawn_scan_weights=None, spawn_lips=None, lips_weights_state=None,
+                 spawn_lips_weights=None, measure=lips_core.measure):
     """`spawn_check(job)` / `spawn_swap(job)` / `spawn_faces(job)` start the GPU steps, `spawn_weights()` starts the model
     download (it fetches every missing file, the Fix faces ones included, never the hybrids), `weights_state()` and
     `faces_weights_state()` -> "ready" | "downloading" | "missing" (swap + check files / Fix faces files).
@@ -204,7 +227,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     the Fix faces routes answer 501. `spawn_film(job)`, `film_weights_state()` and `spawn_film_weights()` do the same for
     film clips; without them POST /film answers 501 and /health has no "film". `spawn_mesh(job)`, `mesh_weights_state()` and
     `spawn_mesh_weights()` are the same for 3D models (POST /mesh, /health "mesh"), and `spawn_scan(job)`,
-    `scan_weights_state()`, `spawn_scan_weights()` for 3D scans (POST /scan, /health "scan")."""
+    `scan_weights_state()`, `spawn_scan_weights()` for 3D scans (POST /scan, /health "scan"), and `spawn_lips(job)`,
+    `lips_weights_state()`, `spawn_lips_weights()` for new words on a video (POST /lips, /health "lips")."""
     from fastapi import FastAPI, File, Form, Header, Request, UploadFile
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import FileResponse, JSONResponse
@@ -235,10 +259,13 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
 
     scan_on = None not in (spawn_scan, scan_weights_state, spawn_scan_weights)
 
+    lips_on = None not in (spawn_lips, lips_weights_state, spawn_lips_weights)
+
     def open_job(job, country_header):
         """The SAFETY RULE for the routes that read or delete a job, decided by the job's own recorded kind (see the module
         text). Call it after before_read(). An unknown id raises 404 here."""
-        if h3.is_mesh_job(root, job) or h3.is_scan_job(root, job) or h3.is_other_engine_job(root, job):
+        if h3.is_mesh_job(root, job) or h3.is_scan_job(root, job) or h3.is_lips_job(root, job) \
+                or h3.is_other_engine_job(root, job):
             return
         if country_header is None:
             raise tsvc.JobError("Unknown job.", 404)
@@ -266,7 +293,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         mesh = {"mesh": {"ready": mesh_weights_state() == "ready", "details": list(h3.MESH_DETAILS)}} if mesh_on else {}
         scan = {"scan": {"ready": scan_weights_state() == "ready", "modes": list(scan_core.MODES),
                          "qualities": list(scan_core.QUALITIES)}} if scan_on else {}
-        return {**film, **mesh, **scan, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
+        lips = {"lips": {"ready": lips_weights_state() == "ready", "seconds": int(lips_core.MAX_SECONDS)}} if lips_on else {}
+        return {**film, **mesh, **scan, **lips, "ok": True, "app": APP_NAME, "version": VERSION, "engine": "minimax-h3", "weights": weights_state(),
                 "label": terr.ENGINE_LABEL, "territory": TERRITORY_SUMMARY,
                 "limits": {"video_mb": tsvc.MAX_VIDEO_BYTES // 2**20, "photo_mb": tsvc.MAX_PHOTO_BYTES // 2**20,
                            "seconds": int(h3.MAX_SECTION_SECONDS), "keep_days": tsvc.JOB_TTL_SECONDS // 86400},
@@ -448,6 +476,48 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         return {"job": job, "state": "queued",
                 "estimate": scan_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
 
+    @app.post("/lips")
+    async def lips(request: Request):
+        # No country header and no territory tick: no MiniMax H3 file is used. Only a lips job can come out of this route.
+        if not lips_on:
+            return film_error(LIPS_UNAVAILABLE, 501)
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > lips_core.MAX_REQUEST_BYTES:     # without one, each file is still capped
+            return film_error(LIPS_TOO_BIG, 413)
+        try:
+            form = await request.form(max_files=2, max_fields=6)
+        except Exception:
+            return film_error("Send the video and the voice as a form upload.", 400)
+        try:
+            files = {}
+            for name, limit in (("video", lips_core.MAX_VIDEO_BYTES), ("audio", lips_core.MAX_AUDIO_BYTES)):
+                got = form.getlist(name)
+                if len(got) != 1 or not hasattr(got[0], "read"):
+                    raise tsvc.JobError("Send exactly one video and one voice.")
+                files[name] = (await got[0].read(limit + 1), got[0].filename)
+            before_read()
+            job = await run_in_threadpool(h3.new_lips_job, root, *files["video"], *files["audio"], form.get("consent"), measure,
+                                          form.get("seed"))
+            state = lips_weights_state()                   # after every check: a bad upload never starts a download
+            if state != "ready":
+                tsvc.delete_job(root, job)
+                if state == "missing":
+                    spawn_lips_weights()
+                return film_error(LIPS_DOWNLOADING, 409, weights="downloading")
+        except tsvc.JobError as e:
+            return film_error(str(e), e.status)
+        finally:
+            await form.close()
+        h3.start_lips(root, job)
+        after_write()
+        try:
+            spawn_lips(job)
+        except Exception:
+            h3.lips_no_face(root, job, "The video could not start: nothing was made. Send it again.")
+            after_write()
+            return film_error("The video could not start on your Modal account. Try again.", 500)
+        return {"job": job, "state": "queued", "estimate": lips_estimate(tsvc.read_meta(tsvc.job_dir(root, job))["request"])}
+
     @app.get("/status/{job}")
     def status(job: str, x_syok_country: str = Header(None)):
         before_read()
@@ -490,6 +560,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         kind = h3.status(root, job)["kind"]
         if kind == "mesh":
             return FileResponse(path, media_type="model/gltf-binary", filename=f"syok-mesh-{job}.glb")
+        if kind == "lips":
+            return FileResponse(path, media_type="video/mp4", filename=f"syok-avatar-{job}.mp4", headers={KIND_HEADER: "lips"})
         if kind == "film":         # no model header: the router names files after swap models only
             return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-film-{job}.mp4")
         return FileResponse(path, media_type="video/mp4", filename=f"syok-h3-{job}.mp4",
