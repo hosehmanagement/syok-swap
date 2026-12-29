@@ -364,3 +364,9 @@ def test_the_modal_app_checks_the_face_on_a_cpu_and_marks_before_it_finishes():
     image = app[app.index("\nlips_image = ("):app.index("\nlight = (")]
     assert "{TBDUB_REF}" in image and "sha256sum -c" in image and re.search(r'\nTBDUB_REF = "[0-9a-f]{40}"', app)
     assert app.count('HERE / "lips_core.py"') == app.count('HERE / "h3_engine.py"') == 4    # every image with the engine has it
+
+
+def test_modal_accepts_every_image():
+    """Modal 1.7.0 and later refuse to deploy an image on Python 3.10 or older."""
+    versions = re.findall(r'debian_slim\(python_version="3\.(\d+)"\)', (ROOT / "h3_app.py").read_text())
+    assert len(versions) >= 3 and min(map(int, versions)) >= 11

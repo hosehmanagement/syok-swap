@@ -205,9 +205,9 @@ scan_image = (
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
 )
-# New words on a video: TBDub as its authors run it (Python 3.10, torch 2.9.0 for CUDA 12.8, their pinned requirements).
+# New words on a video: TBDub as its authors run it, but on Python 3.11 (Modal 1.7 and later refuse 3.10; same pins, torch 2.9.0 for CUDA 12.8, their pinned requirements).
 lips_image = (
-    modal.Image.debian_slim(python_version="3.10")
+    modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "curl", "ffmpeg", "fonts-dejavu-core", "libgl1", "libglib2.0-0", "libegl1", "libgles2")
     .run_commands(f"git clone -q {TBDUB_REPO} {TBDUB} && cd {TBDUB} && git checkout -q {TBDUB_REF}")
     .add_local_file(HERE / "requirements-lips.txt", "/opt/syok/requirements-lips.txt", copy=True)
