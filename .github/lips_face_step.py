@@ -39,7 +39,7 @@ assert code == 0 and isinstance(said, dict) and said["frames"] == 60 and (d / lc
 crop = d / lc.RAW_DIR / "lips_crop.mp4"
 assert lc.measure(crop)["width"] == 512
 ff("-i", d / lc.SOURCE, "-i", d / lc.VOICE, "-c:v", "copy", "-c:a", "aac", "-shortest", d / "made.mp4")
-subprocess.run(lc.mark_command(d / "made.mp4", d / "marked.mp4", FONT), check=True)
+subprocess.run(lc.mark_command(d / "made.mp4", d / "marked.mp4", FONT, lc.measure(d / "made.mp4")["height"]), check=True)
 assert abs(lc.measure(d / "marked.mp4")["duration"] - 2.4) < 0.15
 assert run("two faces", "scale=640:-2,crop=640:640:0:0,split[a][b];[a][b]hstack")[2] == lc.TWO_FACES
 assert run("no face", "scale=640:640,drawbox=t=fill:c=gray")[2] == lc.NO_FACE

@@ -132,10 +132,12 @@ def raw_result(job_dir):
     return Path(job_dir) / RAW_DIR / "lips_tbdub.mp4"
 
 
-def mark_command(src, out, font):
-    """The small "AI" mark in the corner of every frame, and the same said in the file's own notes."""
-    text = (f"drawtext=fontfile={font}:text='AI':fontcolor=white@0.92:fontsize=max(16\\,h/26):box=1:boxcolor=black@0.45:"
-            "boxborderw=max(5\\,h/110):x=w-tw-h/32:y=h-th-h/32")
+def mark_command(src, out, font, height):
+    """The small "AI" mark in the corner of every frame, and the same said in the file's own notes. Plain numbers only: the
+    ffmpeg in the image (Debian 12) does not take a sum for the box's border."""
+    size, border, away = max(16, height // 26), max(5, height // 110), max(12, height // 32)
+    text = (f"drawtext=fontfile={font}:text='AI':fontcolor=white@0.92:fontsize={size}:box=1:boxcolor=black@0.45:"
+            f"boxborderw={border}:x=w-tw-{away}:y=h-th-{away}")
     return ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", text, "-map", "0:v:0", "-map", "0:a:0", "-c:v", "libx264",
             "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
             "-metadata", f"comment={AI_COMMENT}", str(out)]

@@ -591,7 +591,7 @@ def lips_job(job: str):
         if code or not lc.raw_result(d).is_file():
             raise RuntimeError("TBDub made no video")
         marked = Path("/tmp") / f"{job}.mp4"
-        if _run(lc.mark_command(lc.raw_result(d), marked, MARK_FONT)):
+        if _run(lc.mark_command(lc.raw_result(d), marked, MARK_FONT, lc.measure(lc.raw_result(d))["height"])):
             raise RuntimeError("the AI mark could not be put on the video")    # an unmarked video is never a result
         eng.finish(JOBS, job, "swap", marked)
         eng.tsvc.set_stage(d, "swap", seconds=round(time.time() - started))

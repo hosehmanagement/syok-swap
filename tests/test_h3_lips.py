@@ -139,7 +139,7 @@ def test_a_browser_recording_without_a_length_is_still_measured(tmp_path):
 @pytest.mark.skipif(not Path(FONT).is_file(), reason="font not installed")
 def test_every_result_carries_a_mark_that_can_be_seen_and_a_note(tmp_path):
     ff("-f", "lavfi", "-i", "color=c=0x808080:s=720x1280:r=25:d=1", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "aac", "-shortest", tmp_path / "a.mp4")
-    subprocess.run(lc.mark_command(tmp_path / "a.mp4", tmp_path / "b.mp4", FONT), check=True)
+    subprocess.run(lc.mark_command(tmp_path / "a.mp4", tmp_path / "b.mp4", FONT, 1280), check=True)
     cap = cv2.VideoCapture(str(tmp_path / "b.mp4"))
     seen = 0
     while True:
