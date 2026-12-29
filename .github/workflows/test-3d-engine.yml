@@ -2,7 +2,7 @@ name: test the Syok 3D engine on my Modal
 # 3D Studio's own photo-to-3D engine (github.com/syok-labs/syok-3d-studio, folder engine/), a separate Modal app "syok-3d-engine".
 # It is here only because this repository already holds the two Modal secrets. Nothing of Syok Swap is used, changed or deployed.
 # This repository is public, so its run logs are too: they show the test picture and the test
-# model. GitHub masks the two secrets and the Modal account's name. Never use a personal photo here.
+# model. GitHub masks the keys and the Modal account's name. Never use a personal photo here.
 # Starts by hand only. Everything before the last step is free of graphics-card time; the last step makes one model per picture, one after the other.
 on:
   workflow_dispatch:
@@ -23,15 +23,16 @@ on:
         default: "second"
 permissions:
   contents: read
+  statuses: write      # only to show the approval link while it waits
 concurrency: test-3d-engine
 jobs:
   engine:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      # never falls back to the other account: a missing key stops the run in the first Modal step
-      MODAL_TOKEN_ID: ${{ inputs.account == 'first' && secrets.MODAL_TOKEN_ID || inputs.account == 'second' && secrets.MODAL_TOKEN_ID_2 || '' }}
-      MODAL_TOKEN_SECRET: ${{ inputs.account == 'first' && secrets.MODAL_TOKEN_SECRET || inputs.account == 'second' && secrets.MODAL_TOKEN_SECRET_2 || '' }}
+      # "second" has no stored key: the owner approves this one run in the browser, the pass lives 2 hours at most and is deleted at the end
+      MODAL_TOKEN_ID: ${{ inputs.account == 'first' && secrets.MODAL_TOKEN_ID || '' }}
+      MODAL_TOKEN_SECRET: ${{ inputs.account == 'first' && secrets.MODAL_TOKEN_SECRET || '' }}
       SYOK_3D_MAX_SECONDS: "600"   # the run stops itself here; the US$0.71 counts this, the start of the machine and its switch-off
     defaults:
       run:
@@ -46,9 +47,49 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install modal==1.7.1 numpy==2.5.5 scipy==1.18.1 pillow==13.0.0
+      - name: Free - the owner approves this run in the browser (second account; waits up to 20 minutes)
+        if: ${{ inputs.account == 'second' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          # (the same calls as Syok's own "Connect Modal": modalconnect/container/job.py)
+          import json, os, time, urllib.request
+          from modal.client import Client
+          from modal.config import config
+          from modal.token_flow import TokenFlow
+
+          def show(state, words, link=None):
+              body = {"state": state, "context": "modal-approval", "description": words, **({"target_url": link} if link else {})}
+              urllib.request.urlopen(urllib.request.Request(
+                  f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['GITHUB_SHA']}", json.dumps(body).encode(),
+                  {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}), timeout=30).close()
+
+          def approve():
+              with Client.anonymous(config.get("server_url")) as client:
+                  flow = TokenFlow(client)
+                  with flow.start("syok", None, 7200) as (_, link, code):
+                      show("pending", f"Waiting for the owner. Code: {code}", link)
+                      end, errors = time.monotonic() + 1200, 0
+                      while time.monotonic() < end:
+                          try: got = flow.finish(timeout=40.0); errors = 0
+                          except Exception:
+                              errors += 1
+                              if errors >= 5: raise
+                              time.sleep(2); continue
+                          if got is not None: return got
+              return None
+
+          got = None
+          try: got = approve()
+          finally: show("success" if got else "failure", "Approved" if got else "Not approved")
+          if not got: raise SystemExit("Nobody approved the run. Nothing was started.")
+          print("::add-mask::" + got.token_id); print("::add-mask::" + got.token_secret)
+          with open(os.environ["GITHUB_ENV"], "a") as f: f.write(f"MODAL_TOKEN_ID={got.token_id}\nMODAL_TOKEN_SECRET={got.token_secret}\n")
+          PY
       - name: Free - the keys work, and the account's name stays out of this public log
         run: |
-          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET" || { echo "The two keys of this Modal account are not in this repository's secrets yet."; exit 1; }
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET" || { echo "There is no key for this Modal account."; exit 1; }
           python - <<'PY'
           import asyncio, os
           from modal.config import _lookup_workspace, config
@@ -100,6 +141,20 @@ jobs:
             modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$name.glb" --tries 4 --detail standard --seed 7 2>&1 | tee "out/$name.log" || { bad=1; echo "$name did not finish"; }
           done
           exit $bad
+      - name: Delete the pass of this run (second account)
+        if: ${{ always() && inputs.account == 'second' }}
+        run: |
+          test -n "$MODAL_TOKEN_ID" || exit 0
+          python - <<'PY'
+          import os
+          from modal._utils.async_utils import synchronize_api
+          from modal.client import _Client
+          from modal_proto import api_pb2
+          async def delete(tid):
+              client = await _Client.from_env()
+              await client._stub.TokenDelete(api_pb2.TokenDeleteRequest(token_id=tid))
+          synchronize_api(delete)(os.environ["MODAL_TOKEN_ID"]); print("The pass is deleted.")
+          PY
       - name: Take the account's name out of the saved logs
         if: ${{ always() }}
         run: |
