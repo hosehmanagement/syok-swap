@@ -21,7 +21,6 @@ game-slime 4fad538de4ea2e0420c51138c75d84f0e26f6b13d264cce81475623d7522c81d http
 game-tower 644f1436d1e680ee8398b6dd44a64d2675c0995b7cc10824ceb6ac46c60df857 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-tower
 home-armchair 31da05c6b38833efa77d3e74e6dc7e25afe5319aea89c0721ce6c1b26d50d98a https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/home-armchair
 home-clock 22e715a3a55a494bcdf3c196ec429899cf0cf14a67a6d92112b162fcbc65747b https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/home-clock
-home-lamp 5757734cb4c6faf5f0c9acf9a3fc03e7c569f134cec6db9cd7f035152b200687 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/home-lamp
 home-mug 18992d0519f3ee5cc552c0c890355db420c202cfde9b42f16442d563fff264a0 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/home-mug
 home-planter ccb9582973d0c86b745a9e029fddb4548998228ac135685210dd01ced5058f86 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/home-planter
 home-stool 01aa786daf429a9e3f8f1325779eae854f8f2748ebfa0839fe688335404df36c https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/home-stool
