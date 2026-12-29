@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: syok-labs/syok-3d-studio
-          ref: 200b2c45d380666425df7967c61e40bbd6885ef5
+          ref: a958c0c19d04dcb76fd027f5847197b5926ecf9c
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
