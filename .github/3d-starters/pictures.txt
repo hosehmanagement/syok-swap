@@ -12,7 +12,10 @@ animals-whale 147a3cca11902ff209f441cc022a85356e222e1d5ef5d8df6c5e97bb4d77e970 h
 game-campfire 93f2daad2d019dfa6f7d2b92f21f2ed70b003240ae7d3e191db4417cca2219ae https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-campfire
 game-chest 84590955c356da374e953639e83132ec0c77790e552c57b90d623224a55c24d6 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-chest
 game-crystal a5230a1c4b68e6865dd1133e6cde4bae39aed36d1c074b408be1f6816169c1e0 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-crystal
+game-heart 9bdf3e26690a9dada38667032b6d154eb66309c31a0edbc2a8a2117870e49ded https://raw.githubusercontent.com/hosehmanagement/syok-swap/main/.github/3d-starters/game-heart.webp
+game-key c9c4a5565c165ad63b7b90faa2ef9085c96039e2ce75970b2a79a209326dab7e https://raw.githubusercontent.com/hosehmanagement/syok-swap/main/.github/3d-starters/game-key.webp
 game-mushhouse 547473707289c3bcb7b9a644e751fab6b0e694df0fe769726ee6ca07db7c7de1 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-mushhouse
+game-portal de881525d392ac412763b09fb8017a01a99562bbe05ff91c9bb7260554e2f853 https://raw.githubusercontent.com/hosehmanagement/syok-swap/main/.github/3d-starters/game-portal.webp
 game-potion 011ec8a0557e4638f7a3ea2ade1214474e1c604257116d1e0ed652fd6cc12773 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-potion
 game-slime 4fad538de4ea2e0420c51138c75d84f0e26f6b13d264cce81475623d7522c81d https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-slime
 game-tower 644f1436d1e680ee8398b6dd44a64d2675c0995b7cc10824ceb6ac46c60df857 https://syok-ai-router.hosehmanagement.workers.dev/v1/community3d/starter-picture/game-tower
