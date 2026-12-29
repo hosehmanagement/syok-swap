@@ -363,7 +363,7 @@ def test_the_modal_app_checks_the_face_on_a_cpu_and_marks_before_it_finishes():
     assert "torch==2.9.0+cu128" in pins and not [x for x in pins if x.startswith(("insightface", "ultralytics"))]
     image = app[app.index("\nlips_image = ("):app.index("\nlight = (")]
     assert "{TBDUB_REF}" in image and "sha256sum -c" in image and re.search(r'\nTBDUB_REF = "[0-9a-f]{40}"', app)
-    assert app.count('HERE / "lips_core.py"') == app.count('HERE / "h3_engine.py"') == 4    # every image with the engine has it
+    assert app.count('HERE / "lips_core.py"') == app.count('HERE / "h3_engine.py"') == 5    # every image with the engine has it
 
 
 def test_modal_accepts_every_image():

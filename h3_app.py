@@ -24,6 +24,10 @@ type. `fetch` downloads its files too (--no-mesh to skip them).
 (facebook/map-anything-apache) and gsplat, in its OWN image (scan_image; the ComfyUI image is not used). `fetch` downloads
 its weights too (--no-scan to skip them).
 
+Movements (POST /motion -> motion_job): one to five sentences, and optionally a walking path -> a person's movement (JSON)
+with NVIDIA Kimodo and a small Qwen3 text reader, in its OWN image (motion_image). `fetch` downloads its weights too (about
+2.4 GB, --no-motion to skip them); POST /motion also starts that download when they are missing.
+
 New words on a video (POST /lips -> lips_check on a CPU, then lips_job): a video of one person and a voice -> the same video
 with the mouth redrawn to the voice, by TBDub (Apache-2.0) in its OWN image (lips_image). `fetch` downloads its weights too
 (about 15 GB, --no-lips to skip them); POST /lips also starts that download when they are missing.
@@ -36,6 +40,7 @@ Settings chosen at deploy/run time through environment variables (read where `mo
     SYOK_H3_FILM_MINUTES   hard cap on one film clip run (default 60)
     SYOK_H3_MESH_MINUTES   hard cap on one 3D model run (default 45)
     SYOK_H3_SCAN_GPU     GPU for 3D scans (default: the swap's GPU, L40S). The hard cap on one scan run is 45 minutes, fixed.
+    SYOK_H3_MOTION_GPU   GPU for movements (default "L4"; not measured yet). The hard cap on one run is 10 minutes, fixed.
     SYOK_H3_LIPS_GPU     GPU for new words on a video (default: the swap's GPU, L40S; about 28 GB are used)
     SYOK_H3_REGION       optional Modal region(s), comma separated, e.g. "ap" or "ap-southeast". Unset = no pin (Modal picks).
                          Modal bills a region pin at 1.15x (broad, e.g. "ap") or 1.75x (narrow, e.g. "ap-southeast") of the
@@ -121,6 +126,12 @@ SCAN_MINUTES = 45                                                    # hard cap 
 MAPANYTHING_REF = "b9e220cd778b8559e8a868a553bc6890e684ae94"         # facebookresearch/map-anything, Apache-2.0
 GSPLAT_REF = "937e29912570c372bed6747a5c9bf85fed877bae"              # nerfstudio-project/gsplat v1.5.3, Apache-2.0
 DINOV2_REF = "b8931f7bf91576930313be2c6d6af376033b35f0"              # facebookresearch/dinov2 BEFORE its non-commercial
+
+# The movement model and its small text reader need under 3 GB of graphics memory (the adapter's own figure, 2.43 GB).
+GPU_MOTION = os.environ.get("SYOK_H3_MOTION_GPU", "L4")
+MOTION_MINUTES = 10                                                  # hard cap on one movement run (not measured yet)
+KIMODO_REF = "e1c219c99b4b94ba48be1fb6a1cbc64ecee4c954"              # nv-tlabs/kimodo, Apache-2.0
+KIMODO_QWEN_REF = "9d78389a1478e1e622adf80adf9448e449cb5973"         # ubaada/kimodo-qwen-adapter, Apache-2.0
 
 GPU_LIPS = os.environ.get("SYOK_H3_LIPS_GPU", GPU_SWAP)
 LIPS_MINUTES = 20                                                    # hard cap on one new-words run (not measured yet)
@@ -227,6 +238,34 @@ lips_image = (
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
 )
+# The movement job's own image. Kimodo is used from its pinned checkout (its skeleton files are read from there);
+# requirements-motion.txt is the COMPLETE pip list, installed with --no-deps. Kimodo's foot clean-up is a small C++ extension
+# (Eigen from apt, pybind11 from pip): if it does not compile the image is still made, and every movement says it was made
+# without the clean-up.
+motion_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git", "build-essential", "cmake", "libeigen3-dev", "libgl1", "libglib2.0-0")
+    .add_local_file(HERE / "requirements-motion.txt", "/opt/syok/requirements-motion.txt", copy=True)
+    .run_commands("python -m pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cu124 "
+                  "-r /opt/syok/requirements-motion.txt")
+    .run_commands(f"git clone -q https://github.com/nv-tlabs/kimodo.git /opt/kimodo && cd /opt/kimodo "
+                  f"&& git checkout -q {KIMODO_REF}")
+    .run_commands(f"git clone -q https://github.com/ubaada/kimodo-qwen-adapter.git /opt/kimodo-qwen && cd /opt/kimodo-qwen "
+                  f"&& git checkout -q {KIMODO_QWEN_REF}")
+    .run_commands("CC=gcc CXX=g++ CMAKE_PREFIX_PATH=$(python -m pybind11 --cmakedir) python -m pip install --no-deps "
+                  "--no-build-isolation /opt/kimodo/MotionCorrection "
+                  "|| echo 'MotionCorrection did not build: movements will be made without the foot clean-up'")
+    # Fail the cheap CPU build, not a paid GPU run, when something does not import.
+    .run_commands("PYTHONPATH=/opt/kimodo:/opt/kimodo-qwen python -c 'import kimodo.model, kimodo.constraints, "
+                  "kimodo.postprocess; from kimodo_qwen_encoder import QwenKimodoEncoder'")
+    .add_local_file(HERE / "h3_engine.py", "/opt/syok/h3_engine.py")
+    .add_local_file(HERE / "lips_core.py", "/opt/syok/lips_core.py")
+    .add_local_file(HERE / "motion_core.py", "/opt/syok/motion_core.py")
+    .add_local_file(HERE / "motion_gpu.py", "/opt/syok/motion_gpu.py")
+    .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")
+    .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
+    .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
+)
 light = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "libgl1", "libglib2.0-0")
@@ -237,6 +276,7 @@ light = (
     .add_local_file(HERE / "h3_api.py", "/opt/syok/h3_api.py")                       # the web endpoint (web() below)
     .add_local_file(HERE / "h3_territory.py", "/opt/syok/h3_territory.py")           # the licence territory gate
     .add_local_file(HERE / "scan_core.py", "/opt/syok/scan_core.py")                 # POST /scan's upload checks
+    .add_local_file(HERE / "motion_core.py", "/opt/syok/motion_core.py")             # POST /motion's request checks
     .add_local_file(HERE / "texture_service.py", "/opt/syok/texture_service.py")
     .add_local_file(HERE / "texture_transfer.py", "/opt/syok/texture_transfer.py")
     .add_local_file(HERE / "swapkit.py", "/opt/syok/swapkit.py")
@@ -526,6 +566,66 @@ def scan_job(job: str):
     return eng.status(JOBS, job)
 
 
+@app.function(image=motion_image, gpu=GPU_MOTION, region=REGION, memory=16384, volumes={MODELS: models, JOBS: jobs},
+              timeout=MOTION_MINUTES * 60, max_containers=1, scaledown_window=GPU_IDLE_SECONDS)
+def motion_job(job: str):
+    """The paid movement run (POST /motion): one press = one run, the JSON is the job's "swap" result."""
+    eng = _eng()
+    import motion_core as mc
+    started = time.time()
+    os.environ["HF_HUB_OFFLINE"] = os.environ["TRANSFORMERS_OFFLINE"] = "1"    # no other weights, whatever a library tries
+    jobs.reload()
+    models.reload()
+    eng.begin(JOBS, job, "swap")
+    jobs.commit()
+
+    def progress(text):
+        eng.motion_step(JOBS, job, text)
+        jobs.commit()
+
+    try:
+        missing = eng.motion_missing(MODELS)
+        if missing:
+            raise mc.JobError("Model files are missing on your Modal account. Send it again to fetch them.")
+        for p in ("/opt/kimodo", "/opt/kimodo-qwen"):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        import motion_gpu
+        settings = eng.motion_job_inputs(JOBS, job)
+        progress("Loading the model")
+        model = motion_gpu.load(Path(MODELS) / eng.MOTION_FOLDER)
+        names, neutral = motion_gpu.skeleton_of(model)
+        cleanup = motion_gpu.has_foot_cleanup()
+
+        def run(with_cleanup):
+            motion_gpu.seed(settings["seed"])
+            return mc.generate(model, settings, motion_gpu.path_constraint, with_cleanup)
+
+        progress("Making the movement")
+        try:
+            output = run(cleanup)
+        except Exception as e:
+            if not cleanup:
+                raise
+            print("the foot clean-up failed, making the movement without it:", repr(e))
+            cleanup = False
+            output = run(cleanup)
+        data = mc.result(output, names, neutral, cleanup)
+        summary = {"frames": data["frames"], "fps": data["fps"], "foot_cleanup": data["foot_cleanup"],
+                   "seed": settings["seed"], "run_seconds": round(time.time() - started)}
+        eng.finish_motion(JOBS, job, mc.encode(data), summary)
+    except Exception as e:
+        if isinstance(e, mc.JobError):                   # our own plain reasons; a library's text is never shown
+            message = str(e)
+        else:
+            message = "The movement could not be made. Press again to try once more."
+        eng.fail(JOBS, job, "swap", message)
+        raise
+    finally:
+        jobs.commit()
+    return eng.status(JOBS, job)
+
+
 def _run(cmd, cwd=None, minutes=5):
     """A program whose text goes to the Modal log only, never to the person."""
     r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=minutes * 60)
@@ -751,6 +851,42 @@ def fetch_scan_models():
 
 
 @app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
+def fetch_motion_models():
+    """Download the movement weights (about 2.4 GB) if they are not on the Volume yet (CPU only): pinned revisions, sizes and
+    sha256 checked. NVIDIA's licence file comes with its model, and its notice is written beside it."""
+    eng = _eng()
+    from huggingface_hub import hf_hub_download
+    models.reload()
+    flag = Path(MODELS) / eng.MOTION_FETCH_FLAG
+    flag.write_text(str(time.time()))
+    models.commit()
+    tmp = Path(MODELS) / ".partial-motion"           # its own folder: the other fetches remove theirs when they end
+    got = []
+    try:
+        for m, s in eng.motion_downloads():
+            dest = Path(MODELS) / m["folder"] / m["file"]
+            if dest.is_file():
+                got.append(f"{m['folder']}/{m['file']} (already there)")
+                continue
+            # one folder per repository: two of them have a config.json
+            p = Path(hf_hub_download(s["repo_id"], s["path_in_repo"], revision=s["revision"],
+                                     local_dir=str(tmp / s["repo_id"].split("/")[1])))
+            eng.verify_download(p, s)                # wrong size or sha256: the file is deleted and the fetch fails
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), dest)
+            models.commit()
+            got.append(f"{m['folder']}/{m['file']} (size and sha256 checked)")
+        notice = Path(MODELS) / eng.MOTION_FOLDER / eng.MOTION_KIMODO_REPO.split("/")[1] / "Notice"
+        notice.parent.mkdir(parents=True, exist_ok=True)
+        notice.write_text(eng.MOTION_NOTICE + "\n")
+        shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        flag.unlink(missing_ok=True)
+        models.commit()
+    return got
+
+
+@app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
 def fetch_lips_models():
     """Download the new-words weights (about 15 GB) if they are not on the Volume yet (CPU only): pinned revisions, sizes and
     sha256 checked."""
@@ -790,7 +926,8 @@ def model_sizes(sha: bool = False):
     eng = _eng()
     models.reload()
     files = []
-    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES + eng.FILM_MODEL_FILES + eng.MESH_MODEL_FILES + eng.SCAN_MODEL_FILES:
+    for m in eng.MODEL_FILES + eng.ALT_MODEL_FILES + eng.FILM_MODEL_FILES + eng.MESH_MODEL_FILES + eng.SCAN_MODEL_FILES \
+            + eng.MOTION_MODEL_FILES:
         f = Path(MODELS) / m["folder"] / m["file"]
         row = {"name": f"{m['folder']}/{m['file']}", "bytes": f.stat().st_size if f.is_file() else None}
         if m.get("model"):
@@ -828,6 +965,7 @@ def weights_report():
     out["film"] = eng.film_weights_state(MODELS)
     out["mesh"] = eng.mesh_weights_state(MODELS)
     out["scan"] = eng.scan_weights_state(MODELS)
+    out["motion"] = eng.motion_weights_state(MODELS)
     return out
 
 
@@ -913,21 +1051,24 @@ def web():
                                scan_weights_state=lambda: eng.scan_weights_state(MODELS),
                                spawn_scan_weights=fetch_scan_models.spawn, spawn_lips=lips_check.spawn,
                                lips_weights_state=lambda: eng.lips_weights_state(MODELS),
-                               spawn_lips_weights=fetch_lips_models.spawn)
+                               spawn_lips_weights=fetch_lips_models.spawn, spawn_motion=motion_job.spawn,
+                               motion_weights_state=lambda: eng.motion_weights_state(MODELS),
+                               spawn_motion_weights=fetch_motion_models.spawn)
 
 
 # ---------------------------------------------------------------- local entry points
 
 @app.local_entrypoint()
 def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool = True, mesh: bool = True, scan: bool = True,
-          lips: bool = True):
+          lips: bool = True, motion: bool = True):
     """--sources (optional): a JSON file {file: {"repo_id": "owner/name", "path_in_repo": "...", "revision": "..."}} that
     overrides the verified sources built into h3_engine.MODEL_SOURCES. Without it the built-in sources are used.
     --models: the hybrid H3 models to fetch too (comma separated; "" = none). Default: both hybrids (about 42 GB).
     --film (default) / --no-film: the film clip files too (about 23 GB).
     --mesh (default) / --no-mesh: the 3D model files too (about 9 GB).
     --scan (default) / --no-scan: the 3D scan weights too (about 5 GB).
-    --lips (default) / --no-lips: the new-words weights too (about 15 GB)."""
+    --lips (default) / --no-lips: the new-words weights too (about 15 GB).
+    --motion (default) / --no-motion: the movement weights too (about 2.4 GB)."""
     override = json.loads(Path(sources).read_text()) if sources else {}
     chosen = [m.strip() for m in models.split(",") if m.strip()]
     print("\n".join(fetch_models.remote(override, chosen)))
@@ -939,6 +1080,8 @@ def fetch(sources: str = "", models: str = "hybrid-b25,hybrid-b20", film: bool =
         print("\n".join(fetch_scan_models.remote()))
     if lips:
         print("\n".join(fetch_lips_models.remote()))
+    if motion:
+        print("\n".join(fetch_motion_models.remote()))
 
 
 @app.local_entrypoint()
