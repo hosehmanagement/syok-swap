@@ -20,6 +20,10 @@ on:
         description: "Or gallery starters: names from .github/3d-starters/pictures.txt, 15 at most (they replace the choice above)"
         type: string
         default: ""
+      seed:
+        description: "Another number gives another version of the same picture (0 to 999999)"
+        type: string
+        default: "7"
       account:
         description: "Which of my Modal accounts pays (second = the one with free credit left)"
         type: choice
@@ -158,12 +162,21 @@ jobs:
         if: ${{ inputs.paid_test }}
         env:
           PICTURES: ${{ inputs.starters || inputs.pictures }}
+          SEED: ${{ inputs.seed }}
+          PAUSE: "20"
         run: |
+          [[ "$SEED" =~ ^[0-9]{1,6}$ ]] || { echo "The seed is a whole number from 0 to 999999."; exit 1; }
           one() {
             photo=$1; change=""
             if [ "$1" = wolf ]; then photo=boar; change="Turn it into a blue robot wolf"; fi
-            code=0
-            modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$1.glb" --tries 4 --detail standard --seed 7 > "out/$1.log" 2>&1 || code=$?
+            # Modal refuses a start that comes too soon after another one. Asked again only when nothing had started, so nothing is paid twice.
+            for turn in 1 2 3 4; do
+              code=0
+              modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$1.glb" --tries 4 --detail standard --seed "$SEED" > "out/$1.log" 2>&1 || code=$?
+              if [ $code = 0 ] || [ $turn = 4 ]; then break; fi
+              if ! grep -q '^Error: App create rate limit exceeded' "out/$1.log" || grep -qE 'Initialized|JOB ID' "out/$1.log"; then break; fi
+              sleep $((PAUSE * turn))
+            done
             echo "=== $1: $([ $code = 0 ] && grep '^Saved ' "out/$1.log" || echo "did not finish")"
             return $code
           }
