@@ -20,3 +20,19 @@ picture (`node_errors: {}`); the run then stopped at the first empty file (`VAEL
 header too small`), as expected. A wrong file name, a wrong class name, a removed `vae` input and a wrong sampler name were
 each refused with 400. `CreateVideo` + `SaveVideo` (nodes 16 and 17) were also run for real on blank frames and silence and
 wrote an H.264 + AAC MP4. **Never run with the real weights.**
+
+# Guide clip graph (`guide.api.json`)
+
+A guide clip, 1 to 9 pictures and words -> a clip with sound, with MiniMax H3's reference model. `h3_engine.guide_graph` adds
+one `LoadImage` per picture (`ref_images.ref_image_0` is `<Picture 1>`) and fills in the words, size, frame count and seed.
+
+| Part | Source | Licence |
+|---|---|---|
+| `MiniMaxH3ReferenceToVideo` (`ref_image_size` `match`), `res_multistep`, `simple`, 20 steps, `BasicGuider`, no LoRA | ComfyUI's official template [`video_minimax_h3_r2v.json`](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_minimax_h3_r2v.json) with its turbo mode, context windows and upscale off (read 31 Dec 2026), rewritten by hand in API form | MIT, Copyright (c) Comfy Org |
+| `LoadVideo` -> `GetVideoComponents` -> `ref_videos.ref_video_0` | ComfyUI v0.41.2 core nodes (`comfy_extras/nodes_video.py`) | GPL-3.0 (installed at build time) |
+| `minimax_h3_ref2va_pruned_int8_convrot.safetensors`, text encoder, VAEs | the files the swap already uses | MiniMax H3 Community License: not in the US, EU, UK or South Korea |
+
+Checked on 31 Dec 2026 in ComfyUI v0.41.2 on a CPU, with empty stand-in model files: the graph with a guide clip and two pictures is
+accepted without a node error and stops only at the first (empty) model file; a wrong link, a missing prompt or a wrong model name is
+refused. The part that reads the guide clip (`LoadVideo` -> `GetVideoComponents`) ran and gave back 124 frames of 864x480 at 24 fps.
+**Not checked yet:** a real clip on a GPU (picture quality, time, memory).

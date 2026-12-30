@@ -10,20 +10,27 @@ on:
         description: "Also download the model files into your Modal Volume: ~51 GB, plus ~42 GB for the two hybrid H3 models, ~23 GB for the film clip job ~9 GB for the 3D model job, ~5 GB for the 3D scan job, ~15 GB for new words on a video and ~2.4 GB for the movement job (CPU only; files already there are not downloaded twice)"
         type: boolean
         default: false
+      account:
+        description: "Which Modal account pays (first = the two stored secrets, second = you approve this one run in the browser)"
+        type: choice
+        options: ["first", "second"]
+        default: "first"
 permissions:
   contents: read
+  statuses: write      # only to show the approval link of the second account while it waits
 jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
-      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
-      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      MODAL_TOKEN_ID: ${{ inputs.account != 'second' && secrets.MODAL_TOKEN_ID || '' }}
+      MODAL_TOKEN_SECRET: ${{ inputs.account != 'second' && secrets.MODAL_TOKEN_SECRET || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.11"}
       - name: Check the two secrets exist
+        if: ${{ inputs.account != 'second' }}
         run: |
           if [ -z "$MODAL_TOKEN_ID" ] || [ -z "$MODAL_TOKEN_SECRET" ]; then
             echo "::error::Add MODAL_TOKEN_ID and MODAL_TOKEN_SECRET under Settings > Secrets and variables > Actions."
@@ -35,7 +42,59 @@ jobs:
           if printf '%s%s' "$MODAL_TOKEN_ID" "$MODAL_TOKEN_SECRET" | grep -q '[[:space:]]'; then
             echo "::error::A token contains a space or line break. Re-paste it without extra characters."; exit 1
           fi
-      - run: pip install modal
+      - run: pip install modal==1.7.1
+      - name: Free - the owner approves this run in the browser (second account; waits up to 60 minutes)
+        if: ${{ inputs.account == 'second' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          # (the same calls as Syok's own "Connect Modal": modalconnect/container/job.py)
+          import json, os, time, urllib.request
+          from modal.client import Client
+          from modal.config import config
+          from modal.token_flow import TokenFlow
+
+          def show(state, words, link=None):
+              body = {"state": state, "context": "modal-approval", "description": words, **({"target_url": link} if link else {})}
+              urllib.request.urlopen(urllib.request.Request(
+                  f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['GITHUB_SHA']}", json.dumps(body).encode(),
+                  {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}), timeout=30).close()
+
+          def approve():
+              with Client.anonymous(config.get("server_url")) as client:
+                  flow = TokenFlow(client)
+                  with flow.start("syok", None, 7200) as (_, link, code):
+                      show("pending", f"Waiting for the owner. Code: {code}", link)
+                      end, errors = time.monotonic() + 3600, 0
+                      while time.monotonic() < end:
+                          try: got = flow.finish(timeout=40.0); errors = 0
+                          except Exception:
+                              errors += 1
+                              if errors >= 5: raise
+                              time.sleep(2); continue
+                          if got is not None: return got
+              return None
+
+          got = None
+          try: got = approve()
+          finally: show("success" if got else "failure", "Approved" if got else "Not approved")
+          if not got: raise SystemExit("Nobody approved the run. Nothing was started.")
+          print("::add-mask::" + got.token_id); print("::add-mask::" + got.token_secret)
+          with open(os.environ["GITHUB_ENV"], "a") as f: f.write(f"MODAL_TOKEN_ID={got.token_id}\nMODAL_TOKEN_SECRET={got.token_secret}\n")
+          PY
+      - name: Free - the keys work, and the account's name stays out of this public log
+        run: |
+          test -n "$MODAL_TOKEN_ID" && test -n "$MODAL_TOKEN_SECRET" || { echo "There is no key for this Modal account."; exit 1; }
+          python - <<'PY'
+          import asyncio, os
+          from modal.config import _lookup_workspace, config
+          r = asyncio.run(_lookup_workspace(config["server_url"], os.environ["MODAL_TOKEN_ID"], os.environ["MODAL_TOKEN_SECRET"]))
+          names = sorted({n for n in (r.workspace_name, r.username) if n}, key=len, reverse=True)
+          for n in names: print("::add-mask::" + n)
+          with open(os.environ["GITHUB_ENV"], "a") as f: f.write("ACCOUNT_NAMES=" + " ".join(names) + "\n")
+          print("The keys work.")
+          PY
       - name: Deploy (builds the ComfyUI image; the build stops if any node pack fails to load)
         shell: bash   # bash with pipefail, so a failing modal command fails the step even through tee
         run: modal deploy h3_app.py 2>&1 | tee deploy.log
@@ -63,6 +122,24 @@ jobs:
           else
             echo "No web address found in the deploy log." | tee -a health.log
           fi
+      - name: Delete the pass of this run (second account)
+        if: ${{ always() && inputs.account == 'second' }}
+        run: |
+          test -n "$MODAL_TOKEN_ID" || exit 0
+          python - <<'PY'
+          import os
+          from modal._utils.async_utils import synchronize_api
+          from modal.client import _Client
+          from modal_proto import api_pb2
+          async def delete(tid):
+              client = await _Client.from_env()
+              await client._stub.TokenDelete(api_pb2.TokenDeleteRequest(token_id=tid))
+          synchronize_api(delete)(os.environ["MODAL_TOKEN_ID"]); print("The pass is deleted.")
+          PY
+      - name: Take the account's name out of the saved logs
+        if: ${{ always() }}
+        run: |
+          for n in $ACCOUNT_NAMES; do grep -lF -- "$n" ./*.log 2>/dev/null | xargs -r sed -i "s/${n//./\\.}/account/g" || true; done
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:

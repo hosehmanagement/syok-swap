@@ -15,7 +15,7 @@ for what is measured and what is not. The web endpoint (web(), h3_api.py) is the
     modal run h3_app.py::status --job <id>
 
 Film clips (POST /film -> film_job): start picture, optional end picture and a sentence -> a clip with MiniMax H3's
-first-and-last-frame model, on the swap's GPU. `fetch` downloads its two files too (--no-film to skip them).
+first-and-last-frame model, or a guide clip and 1 to 9 pictures -> a clip with its reference model, on the swap's GPU. `fetch` downloads its two files too (--no-film to skip them).
 
 3D models (POST /mesh -> mesh_job): one picture -> one textured .glb with TRELLIS.2 (ComfyUI's own nodes), on the swap's GPU
 type. `fetch` downloads its files too (--no-mesh to skip them).
@@ -432,12 +432,14 @@ def film_job(job: str):
     eng.begin(JOBS, job, "swap")
     jobs.commit()
     try:
-        missing = eng.film_missing(MODELS)
+        guide = eng.is_guide_job(JOBS, job)
+        missing = eng.film_missing(MODELS, guide)
         if missing:
             raise ValueError("Model files are missing on your Modal account: " + ", ".join(missing) + ". Run the fetch step.")
         graph = eng.film_graph_for(JOBS, job)
         # the film graph is ComfyUI's own nodes only: no node pack is loaded, so none can change how the model runs
-        produced = _run_graph(eng, d, graph, eng.FILM_NODES["save"], FILM_MINUTES * 60 - 300,
+        minutes = min(FILM_MINUTES - 5, eng.GUIDE_STOP_MINUTES) if guide else FILM_MINUTES - 5
+        produced = _run_graph(eng, d, graph, (eng.GUIDE_NODES if guide else eng.FILM_NODES)["save"], minutes * 60,
                               extra_args=("--disable-all-custom-nodes",))
         eng.finish(JOBS, job, "swap", produced)
     except Exception as e:
@@ -755,9 +757,10 @@ def fetch_models(sources: dict, hybrids: list = None):
 
 
 @app.function(image=light, volumes={MODELS: models}, secrets=SECRETS, cpu=4, timeout=4 * 3600)
-def fetch_film_models():
-    """Download what a film clip run needs and is not on the Volume yet (CPU only): the two film files from their pinned
-    revision (size and sha256 checked) and, on a new setup, the text encoder and VAEs the swap also uses."""
+def fetch_film_models(guide: bool = False):
+    """Download what a film clip run needs and is not on the Volume yet (CPU only): the two film files, or with guide=True the
+    reference model a guide clip run loads, from their pinned revision (size and sha256 checked) and, on a new setup, the text
+    encoder and VAEs the swap also uses."""
     eng = _eng()
     from huggingface_hub import hf_hub_download
     models.reload()
@@ -767,7 +770,7 @@ def fetch_film_models():
     tmp = Path(MODELS) / ".partial-film"             # its own folder: fetch_models removes ".partial" when it ends
     got = []
     try:
-        for m, s in eng.film_fetch_list():
+        for m, s in eng.film_fetch_list(guide):
             dest = Path(MODELS) / m["folder"] / m["file"]
             if dest.is_file():
                 got.append(f"{m['folder']}/{m['file']} (already there)")
@@ -963,6 +966,7 @@ def weights_report():
     out = {"app": "syok-swap-h3", "weights": eng.weights_state(MODELS), "faces": eng.weights_state(MODELS, stages=("faces",))}
     out["models"] = {k: eng.weights_state(MODELS, model=k) for k in eng.MODEL_CHOICES}
     out["film"] = eng.film_weights_state(MODELS)
+    out["film_guide"] = eng.film_weights_state(MODELS, guide=True)
     out["mesh"] = eng.mesh_weights_state(MODELS)
     out["scan"] = eng.scan_weights_state(MODELS)
     out["motion"] = eng.motion_weights_state(MODELS)
@@ -1045,7 +1049,9 @@ def web():
                                model_weights_state=lambda m: eng.weights_state(MODELS, model=m),
                                spawn_model_weights=lambda m: fetch_models.spawn({}, [m]), spawn_film=film_job.spawn,
                                film_weights_state=lambda: eng.film_weights_state(MODELS),
-                               spawn_film_weights=fetch_film_models.spawn, spawn_mesh=mesh_job.spawn,
+                               spawn_film_weights=fetch_film_models.spawn,
+                               guide_weights_state=lambda: eng.film_weights_state(MODELS, guide=True),
+                               spawn_guide_weights=lambda: fetch_film_models.spawn(True), spawn_mesh=mesh_job.spawn,
                                mesh_weights_state=lambda: eng.mesh_weights_state(MODELS),
                                spawn_mesh_weights=fetch_mesh_models.spawn, spawn_scan=scan_job.spawn,
                                scan_weights_state=lambda: eng.scan_weights_state(MODELS),
