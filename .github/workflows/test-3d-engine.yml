@@ -72,7 +72,7 @@ jobs:
             curl -fsSL -o "out/$name.webp" "$url"
             echo "$sha  out/$name.webp" | sha256sum -c
           done
-      - name: Free - the owner approves this run in the browser (second account; waits up to 20 minutes)
+      - name: Free - the owner approves this run in the browser (second account; waits up to 60 minutes)
         if: ${{ inputs.account == 'second' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,7 +95,7 @@ jobs:
                   flow = TokenFlow(client)
                   with flow.start("syok", None, 7200) as (_, link, code):
                       show("pending", f"Waiting for the owner. Code: {code}", link)
-                      end, errors = time.monotonic() + 1200, 0
+                      end, errors = time.monotonic() + 3600, 0
                       while time.monotonic() < end:
                           try: got = flow.finish(timeout=40.0); errors = 0
                           except Exception:
