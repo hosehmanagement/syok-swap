@@ -17,7 +17,7 @@ on:
         options: ["farmer", "wagon wolf", "boar wagon farmer", "stroller typewriter"]
         default: "farmer"
       starters:
-        description: "Or gallery starters: names from .github/3d-starters/pictures.txt, 14 at most (they replace the choice above)"
+        description: "Or gallery starters: names from .github/3d-starters/pictures.txt, 15 at most (they replace the choice above)"
         type: string
         default: ""
       account:
@@ -64,7 +64,7 @@ jobs:
           mkdir -p out
           [[ "$STARTERS" =~ ^[a-z0-9\ -]+$ ]] || { echo "Only names from the list."; exit 1; }
           read -ra names <<< "$STARTERS"
-          test "${#names[@]}" -ge 1 && test "${#names[@]}" -le 14 && test "$(printf '%s\n' "${names[@]}" | sort -u | wc -l)" = "${#names[@]}" || { echo "1 to 14 different names."; exit 1; }
+          test "${#names[@]}" -ge 1 && test "${#names[@]}" -le 15 && test "$(printf '%s\n' "${names[@]}" | sort -u | wc -l)" = "${#names[@]}" || { echo "1 to 15 different names."; exit 1; }
           for name in "${names[@]}"; do
             line=$(awk -v n="$name" '$1 == n' "$GITHUB_WORKSPACE/this/.github/3d-starters/pictures.txt")
             test -n "$line" || { echo "$name is not on the list."; exit 1; }
@@ -159,14 +159,17 @@ jobs:
         env:
           PICTURES: ${{ inputs.starters || inputs.pictures }}
         run: |
-          bad=0
-          for name in $PICTURES; do
-            echo "=== $name"
-            photo=$name; change=""
-            if [ "$name" = wolf ]; then photo=boar; change="Turn it into a blue robot wolf"; fi
-            modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$name.glb" --tries 4 --detail standard --seed 7 2>&1 | tee "out/$name.log" || { bad=1; echo "$name did not finish"; }
-          done
-          exit $bad
+          one() {
+            photo=$1; change=""
+            if [ "$1" = wolf ]; then photo=boar; change="Turn it into a blue robot wolf"; fi
+            code=0
+            modal run app.py::make --photo "out/$photo.webp" --change "$change" --out "out/$1.glb" --tries 4 --detail standard --seed 7 > "out/$1.log" 2>&1 || code=$?
+            echo "=== $1: $([ $code = 0 ] && grep '^Saved ' "out/$1.log" || echo "did not finish")"
+            return $code
+          }
+          export -f one
+          # two at a time: the same GPU seconds, half the waiting, so 15 models fit well inside the two hours of the pass
+          printf '%s\n' $PICTURES | xargs -P 2 -I{} bash -c 'one "$1"' _ {}
       - name: Delete the pass of this run (second account)
         if: ${{ always() && inputs.account == 'second' }}
         run: |
