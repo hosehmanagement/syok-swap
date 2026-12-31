@@ -439,6 +439,7 @@ def film_job(job: str):
         # the film graph is ComfyUI's own nodes only: no node pack is loaded, so none can change how the model runs
         produced = _run_graph(eng, d, graph, eng.FILM_NODES["save"], FILM_MINUTES * 60 - 300,
                               extra_args=("--disable-all-custom-nodes",))
+        eng.record_film_speeds(JOBS, job)     # speed test only; before finish, so "done" always comes with its timings
         eng.finish(JOBS, job, "swap", produced)
     except Exception as e:
         eng.fail(JOBS, job, "swap", str(e) if isinstance(e, ValueError)
