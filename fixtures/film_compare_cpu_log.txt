@@ -1,0 +1,16 @@
+[32m[INFO][0m got prompt
+[32m[INFO][0m model weight dtype torch.float32, manual cast: None
+[32m[INFO][0m model_type FLOW_AV
+[1m[33m[WARNING][0m lora key not loaded: nothing.lora_A.weight
+[1m[33m[WARNING][0m lora key not loaded: nothing.lora_B.weight
+[32m[INFO][0m Requested to load MiniMaxH3
+[32m[INFO][0m loaded completely;  1.52 MB loaded, full load: True
+  0%|          | 0/8 [00:00<?, ?it/s][32m[INFO][0m BlockSparseAttention: dense (110 tokens): sigma 1 outside the start/end window
+ 12%|█▎        | 1/8 [00:01<00:09,  1.38s/it][32m[INFO][0m BlockSparseAttention: dense (110 tokens): sigma 0.988 outside the start/end window
+ 25%|██▌       | 2/8 [00:02<00:08,  1.44s/it][32m[INFO][0m BlockSparseAttention: dense (1, 110, 1, 128): not on CUDA
+ 38%|███▊      | 3/8 [00:04<00:07,  1.42s/it] 50%|█████     | 4/8 [00:05<00:05,  1.44s/it] 62%|██████▎   | 5/8 [00:07<00:04,  1.44s/it] 75%|███████▌  | 6/8 [00:08<00:02,  1.40s/it] 88%|████████▊ | 7/8 [00:09<00:01,  1.39s/it]100%|██████████| 8/8 [00:11<00:00,  1.38s/it]100%|██████████| 8/8 [00:11<00:00,  1.40s/it]
+[32m[INFO][0m Requested to load MiniMaxH3
+  0%|          | 0/4 [00:00<?, ?it/s] 25%|██▌       | 1/4 [00:01<00:03,  1.31s/it] 50%|█████     | 2/4 [00:02<00:02,  1.31s/it] 75%|███████▌  | 3/4 [00:04<00:01,  1.39s/it]100%|██████████| 4/4 [00:05<00:00,  1.40s/it]100%|██████████| 4/4 [00:05<00:00,  1.38s/it]
+[32m[INFO][0m Requested to load MiniMaxH3
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:01<00:09,  1.34s/it] 25%|██▌       | 2/8 [00:02<00:08,  1.33s/it] 38%|███▊      | 3/8 [00:03<00:06,  1.32s/it] 50%|█████     | 4/8 [00:05<00:05,  1.32s/it] 62%|██████▎   | 5/8 [00:06<00:03,  1.32s/it] 75%|███████▌  | 6/8 [00:07<00:02,  1.32s/it] 88%|████████▊ | 7/8 [00:09<00:01,  1.35s/it]100%|██████████| 8/8 [00:10<00:00,  1.37s/it]100%|██████████| 8/8 [00:10<00:00,  1.35s/it]
+[32m[INFO][0m [32mPrompt executed in 28.62 seconds[0m

@@ -13,6 +13,33 @@ picture loader and `last_frame` when there is no end picture.
 | `minimax_h3_fl2va_pruned_int8_convrot.safetensors`, `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` | `Comfy-Org/MiniMax-H3` at `7361244d` (the LoRA is lightx2v's Turbo) | MiniMax H3 Community License: not in the US, EU, UK or South Korea |
 | Text encoder `qwen3vl_32b_minimax_h3_int4_convrot.safetensors` and the two VAEs | the files the swap already uses (the template names an `nvfp4` encoder instead) | see `docs/H3.md` |
 
+## Speed test (`recipe=compare`, added 31 Dec 2026)
+
+One graph, one run, one mp4 holding the same shot three times, one after the other: **usual, half the steps, sparse**.
+`h3_engine.film_compare` adds nodes 18-33 to the filled graph; nodes 1-17 are the usual clip's (only `CreateVideo` takes the
+joined frames and sound). Loaders, pictures, words, `MiniMaxH3ImageToVideo` and the seed node are shared. No new model file.
+Held at 480p and at most 5 s. The order ComfyUI runs the three samplers in is its own and does not change the film.
+
+| Part | Nodes | Settings |
+|---|---|---|
+| usual | 10-15 | as above: 8 steps, `res_multistep`, `simple` |
+| half the steps | 18-24 | the same LoRA file through `MiniMaxH3SigmaShift` (`shift_video` 12, `shift_audio` 3), 4 steps, `euler`, `simple`. The LoRA maker's table allows 8 or 4 steps for this file |
+| sparse | 25-29 | the usual sampler and schedule with the model patched by ComfyUI's core `BlockSparseAttention` (`comfy_extras/nodes_sparse_attention.py`): `selection` `sol-attn`, `selection.tau` 1.3, `start_percent` 0.2, `end_percent` 1, `min_tokens` 0, `extra_tokens` 256, `sink_conditioning` `exact_kv`, `verbose` true |
+| join | 30-33 | core `ImageBatch` for the frames, core `AudioConcat` for the sound |
+
+**Timings.** After the run, `h3_engine.record_film_speeds` reads the progress bars in ComfyUI's log and puts
+`speeds: [{name, steps, seconds, perStep}]` and `sparse_ran` in the job (`GET /status`); no log text is returned. The 4-step bar
+is `half`; of the two 8-step bars, `sparse` is the one with the sparse node's lines inside it. A sampler that cannot be told
+apart for certain is left out. `seconds` is the bar's time in whole seconds; `perStep` is measured from the third step on.
+`sparse_ran` is true only if the node logged that it used its sparse kernel (`null`: the log could not be read).
+
+**Checked without a GPU (31 Dec 2026):** ComfyUI `b53f77a` on CPU with empty model files accepted the compare graph with and
+without the end picture (`node_errors: {}`); wrong or missing inputs on the added nodes were refused, except an unknown
+`selection` name, which submit does not check. With a tiny random H3 model and stand-ins for the text encoder and VAEs, the
+three samplers (shift node and sparse node included) ran for real; the joining nodes and `SaveVideo` ran on stand-in shots and
+made the three in order. **Never run on a GPU or with the real weights:** whether sparse attention really runs there, and how
+fast each shot is, are not known.
+
 ## Checked without a GPU (26 Dec 2026)
 
 ComfyUI `b53f77a` on CPU, no custom node packs, with empty placeholder model files: `POST /prompt` accepted the graph with and without the end
