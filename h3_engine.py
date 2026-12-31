@@ -627,6 +627,18 @@ FILM_MODEL_LABEL = "MiniMax H3"
 FILM_SECONDS = {"min": 2.5, "max": 15.0, "default": 5.0}
 FILM_PROMPT = {"min": 3, "max": 2000}
 FILM_STEPS = 8
+# POST /film `recipe`: "" / "usual" = the graph above. "compare" = the speed test (film_compare): one run, one mp4 with the same
+# shot three times (usual, half the steps, sparse attention), sharing loaders, pictures, words and seed.
+FILM_RECIPES = ("usual", "compare")
+FILM_COMPARE_SECONDS = 5.0                     # the speed test's longest length
+FILM_COMPARE_RESOLUTION = "480p"               # and its only picture size
+FILM_HALF_STEPS = 4                            # the LoRA maker's table allows 8 or 4 steps for this file
+FILM_SIGMA_SHIFT = {"shift_video": 12.0, "shift_audio": 3.0}
+# The core BlockSparseAttention node's inputs (comfy_extras/nodes_sparse_attention.py). Every one is written out: a value left
+# out of an API graph takes execute()'s default, which is not the schema's (extra_tokens: 0 there, 256 in the schema).
+# "selection.tau" is how the API spells the input of the chosen DynamicCombo option.
+FILM_SPARSE = {"selection": "sol-attn", "selection.tau": 1.3, "start_percent": 0.2, "end_percent": 1.0, "dense_blocks": "",
+               "min_tokens": 0, "extra_tokens": 256, "sink_conditioning": "exact_kv", "verbose": True}
 FILM_MAX_LONG_EDGE = 2048
 FILM_MAX_ASPECT = 4.0
 FILM_MAX_PIXELS = 50_000_000
@@ -636,7 +648,8 @@ GUIDE_RESOLUTIONS = ("480p", "576p")          # larger ones only after one run h
 GUIDE_BAD = "The guide clip could not be read. Send an .mp4, .mov or .webm video."
 # Node ids in workflows/film/film.api.json.
 FILM_NODES = {"start": "1", "end": "2", "unet": "3", "lora": "4", "clip": "5", "videoVae": "6", "audioVae": "7",
-              "video": "8", "noise": "9", "scheduler": "11", "createVideo": "16", "save": "17"}
+              "video": "8", "noise": "9", "scheduler": "11", "sample": "13", "decode": "14", "decodeAudio": "15",
+              "createVideo": "16", "save": "17"}
 FILM_CAP_MINUTES = 60                         # h3_app.FILM_MINUTES default: the hard cap on the paid run
 FILM_STUCK_MESSAGE = ("The film clip stopped without finishing (Modal's time limit, a restart, or no credit left). Press "
                       "again to make a new one.")
@@ -706,8 +719,12 @@ def film_size(width, height, resolution):
     return [w, h]
 
 
-def normalize_film(prompt, resolution=None, length=None, seed=None):
-    """Check the text fields of POST /film. No seed = a random one, so pressing again gives a new take."""
+def normalize_film(prompt, resolution=None, length=None, seed=None, recipe=None):
+    """Check the text fields of POST /film. No seed = a random one, so pressing again gives a new take. Only the speed test
+    adds a "recipe" key: the usual clip's settings are the same with the field empty, "usual" or absent."""
+    recipe = recipe or "usual"
+    if recipe not in FILM_RECIPES:
+        raise JobError('How to film it must be "usual" or "compare".')
     prompt = (prompt or "").strip()
     if not FILM_PROMPT["min"] <= len(prompt) <= FILM_PROMPT["max"]:
         raise JobError(f"Describe the clip in {FILM_PROMPT['min']} to {FILM_PROMPT['max']} characters.")
@@ -717,7 +734,13 @@ def normalize_film(prompt, resolution=None, length=None, seed=None):
     if length is None or length == "":
         length = FILM_SECONDS["default"]
     length = _number(length, "Length", FILM_SECONDS["min"], FILM_SECONDS["max"])
-    return {"prompt": prompt, "resolution": resolution, "length": length, "seed": _seed(seed)}
+    compare = recipe == "compare"
+    if compare and (resolution != FILM_COMPARE_RESOLUTION or length > FILM_COMPARE_SECONDS):
+        raise JobError(f"The speed test is filmed at {FILM_COMPARE_RESOLUTION} and at most {FILM_COMPARE_SECONDS:g} seconds.")
+    s = {"prompt": prompt, "resolution": resolution, "length": length, "seed": _seed(seed)}
+    if compare:
+        s["recipe"] = recipe
+    return s
 
 
 GUIDE_TAG = re.compile(r"<\s*(picture|video|audio)\s*(\d+)\s*>", re.I)
@@ -842,6 +865,8 @@ def film_graph(s, start_name, end_name=None, source=None):
         del g[FILM_NODES["end"]]
         del video["last_frame"]
     g[FILM_NODES["noise"]]["inputs"]["noise_seed"] = s["seed"]
+    if s.get("recipe") == "compare":
+        film_compare(g)
     check_links(g)
     return g
 
@@ -861,6 +886,107 @@ def guide_graph(s, guide_name, picture_names, source=None):
     g[GUIDE_NODES["noise"]]["inputs"]["noise_seed"] = s["seed"]
     check_links(g)
     return g
+
+
+def film_compare(g):
+    """Turn a filled film graph into the speed test, in place. The usual shot's nodes stay as they are. Added: the same shot
+    at half the steps (nodes 18-24) and with sparse attention (25-29), then the frames and the sound joined end to end in that
+    order (30-33). The order ComfyUI runs the samplers in does not change the order of the film."""
+    def node(nid, class_type, title, **inputs):
+        g[nid] = {"inputs": inputs, "class_type": class_type, "_meta": {"title": title}}
+
+    n = FILM_NODES
+    lora, video, noise = [n["lora"], 0], n["video"], [n["noise"], 0]
+    usual = g[n["scheduler"]]["inputs"]
+    schedule = {"scheduler": usual["scheduler"], "denoise": usual["denoise"]}
+
+    def decode(sample, frames, sound, label):
+        node(frames, "VAEDecode", f"Decode video ({label})", samples=[sample, 0], vae=[n["videoVae"], 0])
+        node(sound, "VAEDecodeAudio", f"Decode audio ({label})", samples=[sample, 0], vae=[n["audioVae"], 0])
+
+    node("18", "MiniMaxH3SigmaShift", "Shift for half the steps", model=list(lora), **FILM_SIGMA_SHIFT)
+    node("19", "KSamplerSelect", "Sampler (half the steps)", sampler_name="euler")
+    node("20", "BasicScheduler", "Schedule (half the steps)", model=["18", 0], steps=FILM_HALF_STEPS, **schedule)
+    node("21", "BasicGuider", "Guider (half the steps)", model=["18", 0], conditioning=[video, 0])
+    node("22", "SamplerCustomAdvanced", "Sample (half the steps)", noise=list(noise), guider=["21", 0], sampler=["19", 0],
+         sigmas=["20", 0], latent_image=[video, 1])
+    decode("22", "23", "24", "half the steps")
+
+    node("25", "BlockSparseAttention", "Sparse attention", model=list(lora), **FILM_SPARSE)
+    node("26", "BasicGuider", "Guider (sparse)", model=["25", 0], conditioning=[video, 0])
+    usual_sample = g[n["sample"]]["inputs"]
+    node("27", "SamplerCustomAdvanced", "Sample (sparse)", noise=list(noise), guider=["26", 0],
+         sampler=list(usual_sample["sampler"]), sigmas=list(usual_sample["sigmas"]), latent_image=[video, 1])
+    decode("27", "28", "29", "sparse")
+
+    node("30", "ImageBatch", "Frames: usual, half", image1=[n["decode"], 0], image2=["23", 0])
+    node("31", "ImageBatch", "Frames: and sparse", image1=["30", 0], image2=["28", 0])
+    node("32", "AudioConcat", "Sound: usual, half", audio1=[n["decodeAudio"], 0], audio2=["24", 0], direction="after")
+    node("33", "AudioConcat", "Sound: and sparse", audio1=["32", 0], audio2=["29", 0], direction="after")
+    g[n["createVideo"]]["inputs"].update(images=["31", 0], audio=["33", 0])
+
+
+# ---------------------------------------------------------------- the speed test's timings, read from ComfyUI's own log
+# tqdm's line, e.g. " 38%|###8      | 3/8 [00:15<00:25,  5.02s/it]" (steps done / steps [time so far<time left, rate]).
+_PROGRESS = re.compile(r"\|\s*(\d+)/(\d+)\s*\[((?:\d+:)?\d+:\d\d)<")
+
+
+def film_speeds(log):
+    """(speeds, sparse_ran) from the log of one speed-test run. speeds: [{name, steps, seconds, perStep}] in the film's order,
+    only for samplers that can be told apart for certain. The half-step sampler is the one with 4 steps; of the two with 8, the
+    sparse one is the one whose progress has the sparse node's own lines inside it, so without such a line neither is named.
+    seconds: tqdm's time at the last step (whole seconds; model loading is before the bar, or taken off by ComfyUI itself).
+    perStep: from the 3rd step on, because the first one can also load the model and ComfyUI rewrites the time at the second.
+    sparse_ran: the node said it used its sparse kernel (a "dense (...): reason" line alone means it did not)."""
+    bars, bar, ran = [], None, False
+    for line in re.split(r"[\r\n]+", log):
+        if "BlockSparseAttention: sparse " in line:
+            ran = True
+        if "BlockSparseAttention: " in line and bar and bar["done"] < bar["total"]:
+            bar["sparse"] = True
+        for done, total, clock in _PROGRESS.findall(line):
+            done, total, t = int(done), int(total), 0
+            for part in clock.split(":"):
+                t = t * 60 + int(part)
+            if bar is None or total != bar["total"] or done < bar["done"]:
+                bar = {"total": total, "done": done, "at": {}, "sparse": False}
+                bars.append(bar)
+            bar["done"] = done
+            bar["at"].setdefault(done, t)           # the first line of a step: later ones also count what follows it
+
+    full = [b for b in bars if b["done"] == b["total"] and b["total"] in (FILM_STEPS, FILM_HALF_STEPS)]
+    half = [b for b in full if b["total"] == FILM_HALF_STEPS]
+    whole = [b for b in full if b["total"] == FILM_STEPS]
+    named = {}
+    if len(half) == 1:
+        named["half"] = half[0]
+    if len(whole) == 2 and whole[0]["sparse"] != whole[1]["sparse"]:
+        named["sparse"], named["usual"] = sorted(whole, key=lambda b: not b["sparse"])
+    speeds = []
+    for name in ("usual", "half", "sparse"):
+        if name in named:
+            b = named[name]
+            n, at = b["total"], b["at"]
+            per = (at[n] - at[2]) / (n - 2) if 2 in at else at[n] / n
+            speeds.append({"name": name, "steps": n, "seconds": at[n], "perStep": round(per, 2)})
+    return speeds, ran
+
+
+def record_film_speeds(root, job, log_path="/tmp/comfy.log"):
+    """After a speed-test run: keep the timings in the job's meta.json ("speeds", "sparse_ran"; None = the log could not be
+    read). Any other job is left alone. Never raises: the clip is made and paid for, whatever the log says."""
+    try:
+        d, meta = _h3_meta(root, job)
+        if meta["request"].get("recipe") != "compare":
+            return
+        try:
+            speeds, ran = film_speeds(Path(log_path).read_text(errors="replace"))
+        except Exception:
+            speeds, ran = [], None
+        meta.update(speeds=speeds, sparse_ran=ran)
+        tsvc.write_meta(d, meta)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- mesh job (POST /mesh): one picture -> one textured 3D object
@@ -1705,11 +1831,11 @@ def lips_clean(root, job):
             shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
 
-def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=None):
+def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=None, recipe=None):
     """Store the picture(s) and freeze the settings; returns the job id. Nothing runs yet. `start` / `end` are the uploaded
     bytes (end may be None). Everything is checked before anything is stored. The paid run uses the "swap" stage, so status,
     result and delete work as for a swap."""
-    s = normalize_film(prompt, resolution, length, seed)
+    s = normalize_film(prompt, resolution, length, seed, recipe)
     start_png, w, h = read_picture(start, "start")
     end_png = read_picture(end, "end")[0] if end is not None else None
     s["width"], s["height"] = film_size(w, h, s["resolution"])
@@ -1962,6 +2088,8 @@ def status(root, job, now=None):
         kind, model, label = "mesh", MESH_MODEL, MESH_MODEL_LABEL
     elif is_film(m):
         kind, model, label = "film", GUIDE_MODEL if is_guide(m) else FILM_MODEL, FILM_MODEL_LABEL
+        if "speeds" in m:                              # a finished speed test
+            extra.update(speeds=m["speeds"], sparse_ran=m.get("sparse_ran"))
     else:
         kind, model, label = "swap", job_model(m), model_label(job_model(m))
     return {**extra, "job": job, "kind": kind, "engine": m.get("engine"), "model": model, "model_label": label,

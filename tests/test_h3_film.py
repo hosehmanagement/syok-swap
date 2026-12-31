@@ -337,3 +337,186 @@ def test_the_modal_app_wires_the_film_job_and_its_download():
     assert '.add_local_dir(HERE / "workflows" / "film", "/opt/syok/workflows/film")' in app
     entry = app[app.index("def fetch(sources"):app.index("def sizes(")]
     assert "film: bool = True" in entry and "fetch_film_models.remote()" in entry
+
+
+# ---------------------------------------------------------------- the speed test (recipe=compare)
+
+FIXTURES = ROOT / "fixtures"
+
+
+def compare_settings(**kw):
+    return settings(recipe="compare", **kw)
+
+
+@pytest.mark.parametrize("recipe", [None, "", "usual"])
+def test_the_usual_recipe_is_the_same_request_as_before(recipe):
+    s = h3.normalize_film("A boat leaves.", "480p", 5, 7, recipe)
+    assert s == {"prompt": "A boat leaves.", "resolution": "480p", "length": 5.0, "seed": 7}
+    s.update(width=864, height=480, frames=124)
+    g, want = h3.film_graph(s, "a.png", "b.png"), h3.load_film_workflow()
+    want["1"]["inputs"]["image"], want["2"]["inputs"]["image"] = "a.png", "b.png"
+    want["8"]["inputs"].update(prompt="A boat leaves.", width=864, height=480, length=124)
+    want["9"]["inputs"]["noise_seed"] = 7
+    assert g == want
+
+
+def test_the_speed_test_keeps_the_usual_shot_and_adds_two_more():
+    usual, g = h3.film_graph(settings(), "a.png", "b.png"), h3.film_graph(compare_settings(), "a.png", "b.png")
+    h3.check_links(g)
+    assert sorted(set(g) - set(usual), key=int) == [str(n) for n in range(18, 34)]
+    for nid in usual:                                              # only the joined frames and sound change
+        if nid != "16":
+            assert g[nid] == usual[nid], nid
+    assert g["16"]["inputs"] == {"images": ["31", 0], "fps": 24, "audio": ["33", 0]}
+    kinds = [g[str(n)]["class_type"] for n in range(18, 34)]
+    assert kinds == ["MiniMaxH3SigmaShift", "KSamplerSelect", "BasicScheduler", "BasicGuider", "SamplerCustomAdvanced",
+                     "VAEDecode", "VAEDecodeAudio", "BlockSparseAttention", "BasicGuider", "SamplerCustomAdvanced",
+                     "VAEDecode", "VAEDecodeAudio", "ImageBatch", "ImageBatch", "AudioConcat", "AudioConcat"]
+    # half the steps: the same LoRA'd model through the shift node, 4 steps, euler, simple
+    assert g["18"]["inputs"] == {"model": ["4", 0], "shift_video": 12.0, "shift_audio": 3.0}
+    assert g["19"]["inputs"] == {"sampler_name": "euler"}
+    assert g["20"]["inputs"] == {"model": ["18", 0], "scheduler": "simple", "steps": 4, "denoise": 1}
+    assert g["21"]["inputs"] == {"model": ["18", 0], "conditioning": ["8", 0]}
+    assert g["22"]["inputs"] == {"noise": ["9", 0], "guider": ["21", 0], "sampler": ["19", 0], "sigmas": ["20", 0],
+                                 "latent_image": ["8", 1]}
+    # sparse: as usual (same sampler and schedule nodes), the model patched
+    assert g["25"]["inputs"] == {"model": ["4", 0], "selection": "sol-attn", "selection.tau": 1.3, "start_percent": 0.2,
+                                 "end_percent": 1.0, "dense_blocks": "", "min_tokens": 0, "extra_tokens": 256,
+                                 "sink_conditioning": "exact_kv", "verbose": True}
+    assert g["26"]["inputs"] == {"model": ["25", 0], "conditioning": ["8", 0]}
+    assert g["27"]["inputs"] == {"noise": ["9", 0], "guider": ["26", 0], "sampler": ["10", 0], "sigmas": ["11", 0],
+                                 "latent_image": ["8", 1]}
+    # one seed node for all three; each shot is decoded and the three are joined usual, half, sparse
+    assert [n for n in g.values() if n["class_type"] == "RandomNoise"] == [g["9"]] and g["9"]["inputs"]["noise_seed"] == 7
+    for sample, frames, sound in (("22", "23", "24"), ("27", "28", "29")):
+        assert g[frames]["inputs"] == {"samples": [sample, 0], "vae": ["6", 0]}
+        assert g[sound]["inputs"] == {"samples": [sample, 0], "vae": ["7", 0]}
+    assert g["30"]["inputs"] == {"image1": ["14", 0], "image2": ["23", 0]}
+    assert g["31"]["inputs"] == {"image1": ["30", 0], "image2": ["28", 0]}
+    assert g["32"]["inputs"] == {"audio1": ["15", 0], "audio2": ["24", 0], "direction": "after"}
+    assert g["33"]["inputs"] == {"audio1": ["32", 0], "audio2": ["29", 0], "direction": "after"}
+    loaders = ("UNETLoader", "LoraLoaderModelOnly", "CLIPLoader", "VAELoader", "MiniMaxH3ImageToVideo", "SaveVideo")
+    assert sorted(n["class_type"] for n in g.values() if n["class_type"] in loaders) == sorted(
+        n["class_type"] for n in usual.values() if n["class_type"] in loaders)
+
+
+def test_the_speed_test_without_an_end_picture():
+    g = h3.film_graph(compare_settings(), "a.png")
+    assert "2" not in g and "last_frame" not in g["8"]["inputs"] and "33" in g
+
+
+@pytest.mark.parametrize("data,match", [
+    ({"recipe": "fast"}, 'How to film it must be "usual" or "compare"'), ({"recipe": "Compare"}, "How to film it"),
+    ({"recipe": "compare", "resolution": "768p"}, "480p and at most 5 seconds"),
+    ({"recipe": "compare", "length": "6"}, "480p and at most 5 seconds")])
+def test_a_bad_recipe_or_a_too_big_speed_test_is_refused_before_anything(tmp_path, data, match):
+    r = Rig(tmp_path, film_weights="missing")
+    s = r.post(**data)
+    assert s.status_code == 400 and match in s.json()["message"]
+    assert r.jobs() == [] and r.calls["film"] == 0 and r.calls["film_weights"] == 0
+
+
+def test_a_speed_test_is_one_job_and_one_run(tmp_path):
+    r = Rig(tmp_path, runs=False)
+    job = r.post(recipe="compare", seed="9").json()["job"]
+    assert r.calls["film"] == 1
+    st = r.c.get(f"/status/{job}").json()
+    assert st["request"]["recipe"] == "compare" and "speeds" not in st     # not finished: no timings yet
+    g = h3.film_graph_for(r.root, job)
+    assert g["25"]["class_type"] == "BlockSparseAttention" and g == json.loads((r.root / job / "graph_swap.json").read_text())
+
+
+@pytest.mark.parametrize("recipe", ["", "usual"])
+def test_a_usual_post_stores_no_recipe(tmp_path, recipe):
+    r = Rig(tmp_path, runs=False)
+    job = r.post(recipe=recipe).json()["job"]
+    assert "recipe" not in svc.read_meta(r.root / job)["request"]
+    assert "18" not in h3.film_graph_for(r.root, job)
+
+
+# ---------------------------------------------------------------- reading ComfyUI's log
+
+def cpu_log():
+    """Real: ComfyUI b53f77a on a CPU ran the compare graph's samplers with a tiny random H3 model (stand-ins for the text
+    encoder and VAEs). It ran them sparse first, then half, then usual. The sparse node stayed dense: there is no GPU."""
+    return (FIXTURES / "film_compare_cpu_log.txt").read_text(errors="replace")
+
+
+def aimdo_bar():
+    """Real: ComfyUI's model_trange with dynamic loading on (as on a GPU): 8 steps of 2 s, the first one 6 s longer. It
+    rewrites the elapsed time at the second step so the loading is not counted."""
+    return (FIXTURES / "film_compare_aimdo_log.txt").read_text(errors="replace")
+
+
+def test_the_timings_of_a_real_run_are_named_whatever_order_it_ran_in():
+    speeds, ran = h3.film_speeds(cpu_log())
+    assert speeds == [{"name": "usual", "steps": 8, "seconds": 10, "perStep": 1.33},
+                      {"name": "half", "steps": 4, "seconds": 5, "perStep": 1.5},
+                      {"name": "sparse", "steps": 8, "seconds": 11, "perStep": 1.5}]
+    assert ran is False                                            # "dense (...): not on CUDA" is not running
+
+
+def test_loading_the_model_does_not_count_in_the_time_per_step():
+    sparse = "\n[INFO] BlockSparseAttention: sparse producer path: 40000 tokens, sinks (0, 5)/(0, 0)\n"
+    head, mid, tail = aimdo_bar().partition(" 38%")                  # the sparse node's line, inside the second bar
+    assert mid
+    marked = head + sparse + mid + tail
+    speeds, ran = h3.film_speeds(aimdo_bar() + marked)
+    assert ran is True
+    assert speeds == [{"name": "usual", "steps": 8, "seconds": 16, "perStep": 2.0},
+                      {"name": "sparse", "steps": 8, "seconds": 16, "perStep": 2.0}]
+
+
+def test_slow_steps_and_hours_are_read():
+    bar = "".join(f"\r x%|##  | {n}/4 [{t}<00:10, 90.00s/it]" for n, t in enumerate(["00:00", "05:00", "59:00", "1:00:30", "1:02:00"]))
+    assert h3.film_speeds(bar)[0] == [{"name": "half", "steps": 4, "seconds": 3720, "perStep": 90.0}]
+
+
+def test_what_cannot_be_told_apart_is_not_named():
+    log = cpu_log()
+    no_lines = re.sub(r"\x1b\[32m\[INFO\]\x1b\[0m BlockSparseAttention[^\r\n]*", "", log)
+    assert [x["name"] for x in h3.film_speeds(no_lines)[0]] == ["half"]
+    cut = log[:log.rindex("| 3/8 [")]                              # the last sampler never finished
+    assert [x["name"] for x in h3.film_speeds(cut)[0]] == ["half"]
+    assert h3.film_speeds("") == ([], False) and h3.film_speeds("no bars here [00:01<") == ([], False)
+
+
+def finished_film(tmp_path, recipe):
+    job = h3.new_film_job(tmp_path, picture(), None, "A boat leaves.", recipe=recipe)
+    h3.start_film(tmp_path, job)
+    return job
+
+
+def test_status_returns_the_speed_tests_timings(tmp_path):
+    job = finished_film(tmp_path, "compare")
+    log = tmp_path / "comfy.log"
+    log.write_text(cpu_log())
+    h3.record_film_speeds(tmp_path, job, log)
+    st = h3.status(tmp_path, job)
+    assert [x["name"] for x in st["speeds"]] == ["usual", "half", "sparse"] and st["sparse_ran"] is False
+    assert "BlockSparse" not in json.dumps(st) and "it/s" not in json.dumps(st)     # no log text reaches the user
+    assert st["swap"]["state"] == "queued"                          # recording touches nothing else
+
+
+def test_a_log_that_cannot_be_read_never_fails_the_job(tmp_path):
+    job = finished_film(tmp_path, "compare")
+    h3.record_film_speeds(tmp_path, job, tmp_path / "no-such.log")
+    st = h3.status(tmp_path, job)
+    assert st["speeds"] == [] and st["sparse_ran"] is None
+    (tmp_path / "bad.log").write_bytes(b"\xff\xfe\x00 | 4/4 [99<")
+    h3.record_film_speeds(tmp_path, job, tmp_path / "bad.log")
+    h3.record_film_speeds(tmp_path, "0" * 16, tmp_path / "bad.log")               # no such job: still no error
+
+
+def test_a_usual_clip_records_no_timings(tmp_path):
+    job = finished_film(tmp_path, "usual")
+    (tmp_path / "comfy.log").write_text(cpu_log())
+    h3.record_film_speeds(tmp_path, job, tmp_path / "comfy.log")
+    st = h3.status(tmp_path, job)
+    assert "speeds" not in st and "sparse_ran" not in st
+
+
+def test_the_app_records_the_timings_before_the_job_is_done():
+    app = (ROOT / "h3_app.py").read_text()
+    job = app[app.index("def film_job("):app.index("def fetch_models(")]
+    assert job.index("_run_graph(") < job.index("eng.record_film_speeds(JOBS, job)") < job.index('eng.finish(JOBS, job, "swap"')

@@ -205,7 +205,8 @@ def test_territory_comes_first(tmp_path, headers):
 @pytest.mark.parametrize("kwargs,match", [
     ({"territory": ""}, "Tick"), ({"start": True}, "not both"), ({"pictures": 0}, "1 to 9 pictures"), ({"pictures": 10}, "1 to 9 pictures"),
     ({"guide": False}, "Add the guide"), ({"length": "5"}, "length out"), ({"prompt": "Two men run."}, "<Video 1>"),
-    ({"prompt": WORDS + "<Picture 3>"}, "<Picture 3>"), ({"resolution": "9p"}, "Resolution"), ({"resolution": "1080p"}, "480p, 576p"), ({"seed": "-1"}, "Seed")])
+    ({"prompt": WORDS + "<Picture 3>"}, "<Picture 3>"), ({"resolution": "9p"}, "Resolution"), ({"resolution": "1080p"}, "480p, 576p"), ({"seed": "-1"}, "Seed"),
+    ({"recipe": "compare"}, "start picture"), ({"recipe": "x"}, "start picture")])
 def test_a_bad_field_starts_nothing_not_even_a_download(tmp_path, kwargs, match):
     r = Rig(tmp_path, weights="missing")
     s = r.post(**kwargs)

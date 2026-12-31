@@ -441,6 +441,7 @@ def film_job(job: str):
         minutes = min(FILM_MINUTES - 5, eng.GUIDE_STOP_MINUTES) if guide else FILM_MINUTES - 5
         produced = _run_graph(eng, d, graph, (eng.GUIDE_NODES if guide else eng.FILM_NODES)["save"], minutes * 60,
                               extra_args=("--disable-all-custom-nodes",))
+        eng.record_film_speeds(JOBS, job)     # speed test only; before finish, so "done" always comes with its timings
         eng.finish(JOBS, job, "swap", produced)
     except Exception as e:
         eng.fail(JOBS, job, "swap", str(e) if isinstance(e, ValueError)

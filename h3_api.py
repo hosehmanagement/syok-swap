@@ -33,6 +33,7 @@ Routes:
 
 Film clip (start picture, optional end picture, one sentence -> a clip; MiniMax H3 first-and-last-frame model):
     POST   /film            multipart: start (jpg/png/webp), end (optional), prompt (3 to 2000 characters), territory=yes,
+                            recipe (optional: "" / "usual", or "compare" = the speed test; 480p, at most 5 s),
                             resolution (a preset, default 480p), length (2.5 to 15 s, default 5), seed (optional)
                             -> {"job", "state": "queued", "estimate"}; the PAID run starts at once. Territory header as on
                             /swap (451). No tick, or a bad field: 400 {"error", "message"}. Model files not there yet:
@@ -402,8 +403,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     @app.post("/film")
     async def film(start: UploadFile = File(None), end: UploadFile = File(None), prompt: str = Form(""),
                    territory: str = Form(""), resolution: str = Form(h3.DEFAULT_RESOLUTION), length: str = Form(""),
-                   seed: str = Form(""), guide: UploadFile = File(None), picture: list[UploadFile] = File(None),
-                   x_syok_country: str = Header(None)):
+                   seed: str = Form(""), recipe: str = Form(""), guide: UploadFile = File(None),
+                   picture: list[UploadFile] = File(None), x_syok_country: str = Header(None)):
         # The licence gate comes first: nothing is read, stored or started for a refused country.
         country = territory_gate(x_syok_country)
         if not terr.territory_consent_given(territory):
@@ -411,12 +412,13 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         # a form's untouched file box (no name, no bytes) is no file; an untouched start box is left to the start picture's own check
         guide, picture = (guide if sent(guide) else None), [p for p in picture or [] if sent(p)]
         if guide is not None or picture:
-            return await film_from_guide(country, territory, start, end, guide, picture, prompt, resolution, length, seed)
+            return await film_from_guide(country, territory, start, end, guide, picture, prompt, resolution, length, seed,
+                                         recipe)
         if not film_on:
             return film_error(FILM_UNAVAILABLE, 501)
         try:
             # every field is checked before anything is downloaded, stored or started
-            h3.normalize_film(prompt, resolution, length, seed)
+            h3.normalize_film(prompt, resolution, length, seed, recipe)
             pictures = []
             for upload, name in ((start, "start"), (end, "end")):
                 data = None if upload is None else await upload.read(tsvc.MAX_PHOTO_BYTES + 1)
@@ -433,12 +435,12 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
                 if state == "missing":
                     spawn_film_weights()
                 return film_error(FILM_DOWNLOADING, 409, weights="downloading")
-            job = h3.new_film_job(root, pictures[0], pictures[1], prompt, resolution, length, seed)
+            job = h3.new_film_job(root, pictures[0], pictures[1], prompt, resolution, length, seed, recipe)
         except tsvc.JobError as e:
             return film_error(str(e), e.status)
         return run_film(job, country, territory)
 
-    async def film_from_guide(country, territory, start, end, guide, pictures, prompt, resolution, length, seed):
+    async def film_from_guide(country, territory, start, end, guide, pictures, prompt, resolution, length, seed, recipe):
         """POST /film with a guide clip. The caller has already passed the licence gate."""
         if not guide_on:
             return film_error(FILM_UNAVAILABLE, 501)
@@ -450,6 +452,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
                 raise tsvc.JobError("Add the guide clip.")
             if length.strip():
                 raise tsvc.JobError("Leave the length out: the clip is as long as the guide clip.")
+            if recipe not in ("", "usual"):
+                raise tsvc.JobError("The speed test films from a start picture, not from a guide clip.")
             h3.check_guide_fields(prompt, len(pictures), resolution, seed)
             before_read()
             state = guide_weights_state()
