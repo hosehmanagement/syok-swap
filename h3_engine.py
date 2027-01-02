@@ -55,6 +55,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -63,6 +64,7 @@ import cv2
 import numpy as np
 
 import lips_core
+import swapkit
 import texture_service as tsvc
 from texture_service import JobError
 
@@ -602,6 +604,22 @@ FILM_MODEL_SOURCES = {
                      "revision": FILM_REVISION, "size": 1956193000,
                      "sha256": "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e"},
 }
+# A film job made from a GUIDE CLIP (POST /film with `guide` and 1 to 9 `picture`): H3's reference model follows the clip's
+# movement and takes the people's looks from the pictures. It loads the swap's original model file, not the two files above.
+GUIDE_WORKFLOW = Path(__file__).resolve().parent / "workflows" / "film" / "guide.api.json"
+GUIDE_DIFFUSION_FILE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"     # = BASE_DIFFUSION_FILE, already used by the swap
+GUIDE_MODEL_FILES = [{"folder": "diffusion_models", "file": GUIDE_DIFFUSION_FILE, "for": ("film",)}]
+GUIDE_MODEL_SOURCES = {
+    GUIDE_DIFFUSION_FILE: {"repo_id": FILM_REPO, "path_in_repo": "diffusion_models/" + GUIDE_DIFFUSION_FILE,
+                           "revision": FILM_REVISION, "size": 20970379616,
+                           "sha256": "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779"},
+}
+GUIDE_MODEL = "ref2va"
+GUIDE_STEPS = 20                              # the official template's setting without its turbo LoRA
+GUIDE_MAX_PICTURES = 9                        # the node's own limit
+GUIDE_STOP_MINUTES = 30                       # a guide run that is not done by then is stopped, so one press has a bounded cost
+GUIDE_NODES = {"guide": "1", "frames": "2", "unet": "3", "clip": "5", "videoVae": "6", "audioVae": "7", "video": "8",
+               "noise": "9", "scheduler": "11", "createVideo": "16", "save": "17"}
 FILM_SHARED_FILES = ("qwen3vl_32b_minimax_h3_int4_convrot.safetensors", "minimax_h3_video_vae_int8_convrot.safetensors",
                      "minimax_h3_audio_vae_fp32.safetensors")
 FILM_MODEL = "fl2va"                          # what GET /status reports as a film job's model
@@ -624,6 +642,10 @@ FILM_SPARSE = {"selection": "sol-attn", "selection.tau": 1.3, "start_percent": 0
 FILM_MAX_LONG_EDGE = 2048
 FILM_MAX_ASPECT = 4.0
 FILM_MAX_PIXELS = 50_000_000
+GUIDE_MAX_PIXELS = 3840 * 2160
+GUIDE_CONVERT_SECONDS = 20                    # each ffmpeg step: the router gives a request up after 45 s
+GUIDE_RESOLUTIONS = ("480p", "576p")          # larger ones only after one run has been timed (memory, cost)
+GUIDE_BAD = "The guide clip could not be read. Send an .mp4, .mov or .webm video."
 # Node ids in workflows/film/film.api.json.
 FILM_NODES = {"start": "1", "end": "2", "unet": "3", "lora": "4", "clip": "5", "videoVae": "6", "audioVae": "7",
               "video": "8", "noise": "9", "scheduler": "11", "sample": "13", "decode": "14", "decodeAudio": "15",
@@ -633,39 +655,45 @@ FILM_STUCK_MESSAGE = ("The film clip stopped without finishing (Modal's time lim
                       "again to make a new one.")
 
 
-def film_downloads():
-    """[(file entry, source)] for the two film files. A source without a pinned revision, size and sha256 is refused."""
+def film_own_files(guide=False):
+    """The model files only this kind of film job loads (the text encoder and the two VAEs are shared)."""
+    return GUIDE_MODEL_FILES if guide else FILM_MODEL_FILES
+
+
+def film_downloads(guide=False):
+    """[(file entry, source)] of film_own_files. A source without a pinned revision, size and sha256 is refused."""
     out = []
-    for m in FILM_MODEL_FILES:
-        s = FILM_MODEL_SOURCES.get(m["file"]) or {}
+    for m in film_own_files(guide):
+        s = (GUIDE_MODEL_SOURCES if guide else FILM_MODEL_SOURCES).get(m["file"]) or {}
         if not (s.get("revision") and s.get("size") and s.get("sha256") and s.get("repo_id")):
             raise ValueError(f"{m['file']}: a film source needs a pinned revision, size and sha256.")
         out.append((m, s))
     return out
 
 
-def film_fetch_list():
-    """[(file entry, source)] of everything a film run needs: the shared files (MODEL_SOURCES) and the two film files."""
+def film_fetch_list(guide=False):
+    """[(file entry, source)] of everything a film run needs: the shared files (MODEL_SOURCES) and its own files."""
     shared = [(m, MODEL_SOURCES[m["file"]]) for m in MODEL_FILES if m["file"] in FILM_SHARED_FILES]
-    return shared + film_downloads()
+    return shared + film_downloads(guide)
 
 
-def film_missing(models_dir):
-    """Files a film run needs (shared text encoder and VAEs + the two film files) that are not on the Volume."""
-    need = [m for m in MODEL_FILES if m["file"] in FILM_SHARED_FILES] + FILM_MODEL_FILES
+def film_missing(models_dir, guide=False):
+    """Files a film run needs (shared text encoder and VAEs + its own files) that are not on the Volume."""
+    need = [m for m in MODEL_FILES if m["file"] in FILM_SHARED_FILES] + film_own_files(guide)
     return [f"{m['folder']}/{m['file']}" for m in need if not (Path(models_dir) / m["folder"] / m["file"]).is_file()]
 
 
-def film_weights_state(models_dir, now=None, stale=None):
-    """"ready" | "downloading" | "missing". downloading = the film fetch holds its own start flag, or only shared files are
-    missing while the swap's fetch (which brings them) is running."""
-    missing = film_missing(models_dir)
+def film_weights_state(models_dir, now=None, stale=None, guide=False):
+    """"ready" | "downloading" | "missing". downloading = the film fetch (either kind, one at a time) holds its start flag,
+    or everything missing is brought by the swap's fetch, which is running."""
+    missing = film_missing(models_dir, guide)
     if not missing:
         return "ready"
     stale = FETCH_STALE_SECONDS if stale is None else stale
     if fetch_running(models_dir, now, stale, FILM_FETCH_FLAG):
         return "downloading"
-    if not any(f"{m['folder']}/{m['file']}" in missing for m in FILM_MODEL_FILES) and fetch_running(models_dir, now, stale):
+    swap_brings = {f"{m['folder']}/{m['file']}" for m in MODEL_FILES}
+    if set(missing) <= swap_brings and fetch_running(models_dir, now, stale):
         return "downloading"
     return "missing"
 
@@ -713,6 +741,82 @@ def normalize_film(prompt, resolution=None, length=None, seed=None, recipe=None)
     if compare:
         s["recipe"] = recipe
     return s
+
+
+GUIDE_TAG = re.compile(r"<\s*(picture|video|audio)\s*(\d+)\s*>", re.I)
+
+
+def normalize_guide_prompt(prompt, pictures):
+    """The sentence of a guide clip job, its tags written the way the model reads them. The words must say what the guide clip
+    is for (<Video 1>) and may only name pictures that were sent (<Picture 1> is the first one)."""
+    used = set()
+
+    def tidy(m):
+        used.add((m[1].capitalize(), int(m[2])))
+        return f"<{m[1].capitalize()} {int(m[2])}>"
+
+    prompt = GUIDE_TAG.sub(tidy, prompt)
+    if len(prompt) > FILM_PROMPT["max"]:
+        raise JobError(f"Describe the clip in {FILM_PROMPT['min']} to {FILM_PROMPT['max']} characters.")
+    if ("Video", 1) not in used:
+        raise JobError("Say in the words what to take from the guide clip, and call it <Video 1>.")
+    for kind, n in sorted(used):
+        if kind == "Picture" and not 1 <= n <= pictures:
+            raise JobError(f"The words name <Picture {n}>, but {pictures} picture(s) were sent.")
+        if kind == "Audio" or (kind == "Video" and n != 1):
+            raise JobError(f"The words name <{kind} {n}>, but there is only <Video 1>.")
+    return prompt
+
+
+def guide_frames(frames):
+    """Frames of the finished clip: the guide's own count, rounded DOWN to the model's 17k+5 grid, so both have the same
+    length (the node cuts a guide the same way)."""
+    return _grid_floor(int(frames))
+
+
+def read_guide(data, resolution, tmp_dir, probe=None):
+    """Check the uploaded guide clip and re-save it for the model: 24 frames a second, the output's size, no sound, exactly the
+    output's frame count. Returns (mp4 path in tmp_dir, width, height, frames). CPU only, before anything is stored or started."""
+    if not data:
+        raise JobError("Add the guide clip.")
+    if len(data) > tsvc.MAX_VIDEO_BYTES:
+        raise JobError(f"The guide clip is larger than {tsvc.MAX_VIDEO_BYTES // 2**20} MB.")
+    if data[4:8] != b"ftyp" and data[:4] != b"\x1a\x45\xdf\xa3":        # mp4 / mov, or webm: never a playlist ffmpeg would follow
+        raise JobError(GUIDE_BAD)
+    raw, out = Path(tmp_dir) / "guide_in", Path(tmp_dir) / "guide.mp4"
+    raw.write_bytes(data)
+    safe = ["ffmpeg", "-y", "-v", "error", "-protocol_whitelist", "file"]
+    lo, hi = FILM_SECONDS["min"], FILM_SECONDS["max"]
+    try:
+        info = (probe or swapkit.probe)(raw)
+        duration = float(info["duration"])
+        if int(info["width"]) * int(info["height"]) > GUIDE_MAX_PIXELS:
+            raise JobError("The guide clip's picture is too large (4K at most).")
+        if not lo <= duration <= hi + 0.5:                 # a 15 s clip often says 15.02
+            raise JobError(f"The guide clip must be {lo:g} to {hi:g} seconds long. This one is {duration:.1f} s.")
+        # the shape is read from a frame as it is SHOWN: a phone clip is stored lying down with a "turn me" note
+        still = Path(tmp_dir) / "guide_still.png"
+        swapkit.sh([*safe, "-i", str(raw), "-map", "0:v:0", "-vf", "scale=iw*sar:ih,setsar=1", "-frames:v", "1", str(still)],
+                   timeout=GUIDE_CONVERT_SECONDS)
+        h, w = cv2.imread(str(still)).shape[:2]
+        if max(w, h) / min(w, h) > FILM_MAX_ASPECT:
+            raise JobError("The guide clip is too wide or too tall (at most 4 to 1).")
+        width, height = film_size(w, h, resolution)
+        whole = Path(tmp_dir) / "guide_whole.mp4"
+        swapkit.sh([*safe, "-i", str(raw), "-map", "0:v:0", "-an", "-vf",
+                    f"fps={FPS},scale={width}:{height}:flags=lanczos,setsar=1", "-frames:v", str(film_frames(hi)), "-c:v", "libx264",
+                    "-preset", "ultrafast", "-crf", "10", "-bf", "0", "-pix_fmt", "yuv420p", str(whole)], timeout=GUIDE_CONVERT_SECONDS)
+        count = sum(1 for _ in swapkit.frames(whole))
+        frames = guide_frames(count) if count >= 5 else 0
+        if frames < guide_frames(lo * FPS):
+            raise JobError(GUIDE_BAD)
+        # no B-frames above, so the clip can be cut to the exact count without encoding it again
+        swapkit.sh([*safe, "-i", str(whole), "-c", "copy", "-frames:v", str(frames), str(out)], timeout=GUIDE_CONVERT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise JobError("The guide clip took too long to prepare. Send a shorter or smaller one.") from None
+    except (RuntimeError, StopIteration, KeyError, ValueError, TypeError, AttributeError, ZeroDivisionError) as e:
+        raise (e if isinstance(e, JobError) else JobError(GUIDE_BAD)) from None
+    return out, width, height, frames
 
 
 def _seed(seed):
@@ -763,6 +867,23 @@ def film_graph(s, start_name, end_name=None, source=None):
     g[FILM_NODES["noise"]]["inputs"]["noise_seed"] = s["seed"]
     if s.get("recipe") == "compare":
         film_compare(g)
+    check_links(g)
+    return g
+
+
+def guide_graph(s, guide_name, picture_names, source=None):
+    """The graph a guide clip run submits. One LoadImage is added per picture, in the order sent, so <Picture 1> is the first."""
+    if not 1 <= len(picture_names) <= GUIDE_MAX_PICTURES:
+        raise ValueError("a guide clip run needs 1 to 9 pictures")
+    g = copy.deepcopy(source or json.loads(GUIDE_WORKFLOW.read_text()))
+    g[GUIDE_NODES["guide"]]["inputs"]["file"] = guide_name
+    video = g[GUIDE_NODES["video"]]["inputs"]
+    video.update(prompt=s["prompt"], width=s["width"], height=s["height"], length=s["frames"])
+    for i, name in enumerate(picture_names):
+        node = str(20 + i)
+        g[node] = {"inputs": {"image": name}, "class_type": "LoadImage", "_meta": {"title": f"Picture {i + 1}"}}
+        video[f"ref_images.ref_image_{i}"] = [node, 0]
+    g[GUIDE_NODES["noise"]]["inputs"]["noise_seed"] = s["seed"]
     check_links(g)
     return g
 
@@ -1736,6 +1857,50 @@ def new_film_job(root, start, end, prompt, resolution=None, length=None, seed=No
     return job
 
 
+def check_guide_fields(prompt, pictures, resolution=None, seed=None):
+    """The text fields of a guide clip job and the number of pictures, before any file is read. Returns the settings."""
+    s = normalize_film(prompt, resolution, None, seed)
+    if not 1 <= pictures <= GUIDE_MAX_PICTURES:
+        raise JobError(f"Add 1 to {GUIDE_MAX_PICTURES} pictures with the guide clip.")
+    if s["resolution"] not in GUIDE_RESOLUTIONS:
+        raise JobError("With a guide clip the resolution must be one of " + ", ".join(GUIDE_RESOLUTIONS) + ".")
+    s["prompt"] = normalize_guide_prompt(s["prompt"], pictures)
+    return s
+
+
+def new_guide_job(root, guide, pictures, prompt, resolution=None, seed=None, probe=None):
+    """A film job made from a guide clip and 1 to 9 pictures (uploaded bytes, in order). Everything is checked before anything
+    is stored. The clip is as long as the guide."""
+    s = check_guide_fields(prompt, len(pictures), resolution, seed)
+    pngs = [read_picture(p, f"number {i}")[0] for i, p in enumerate(pictures, 1)]
+    with tempfile.TemporaryDirectory() as tmp:
+        clip, s["width"], s["height"], s["frames"] = read_guide(guide, s["resolution"], tmp, probe)
+        s.update(length=round(s["frames"] / FPS, 3), end_picture=False, guide=True, pictures=len(pngs), steps=GUIDE_STEPS)
+        job = uuid.uuid4().hex[:16]
+        d = Path(root) / job
+        d.mkdir(parents=True)
+        try:
+            shutil.copyfile(clip, d / "guide.mp4")
+            for i, png in enumerate(pngs, 1):
+                (d / f"picture_{i}.png").write_bytes(png)
+            tsvc.write_meta(d, {"job": job, "created": time.time(), "kind": KIND, "engine": "minimax-h3", "task": "film",
+                                "request": s, "clips": 1, "check": {"state": "idle"},
+                                "swap": {"state": "idle", "attempts": 0}, "faces": dict(IDLE_FACES)})
+        except Exception:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+    return job
+
+
+def is_guide(meta):
+    """A film job made from a guide clip."""
+    return is_film(meta) and bool((meta.get("request") or {}).get("guide"))
+
+
+def is_guide_job(root, job):
+    return is_guide(_h3_meta(root, job)[1])
+
+
 def start_film(root, job):
     """Queue the paid film run. One press = one run: only a fresh job can be queued."""
     d, meta = _h3_meta(root, job)
@@ -1753,10 +1918,17 @@ def film_graph_for(root, job):
         raise JobError("This is not a film clip job.", 409)
     inp = d / IN_DIR
     inp.mkdir(exist_ok=True)
-    names = ["start.png"] + (["end.png"] if meta["request"]["end_picture"] else [])
+    guide = is_guide(meta)
+    if guide:
+        names = ["guide.mp4"] + [f"picture_{i}.png" for i in range(1, meta["request"]["pictures"] + 1)]
+    else:
+        names = ["start.png"] + (["end.png"] if meta["request"]["end_picture"] else [])
     for name in names:
         shutil.copyfile(d / name, inp / name)
-    g = film_graph(meta["request"], "start.png", "end.png" if meta["request"]["end_picture"] else None)
+    if guide:
+        g = guide_graph(meta["request"], names[0], names[1:])
+    else:
+        g = film_graph(meta["request"], "start.png", "end.png" if meta["request"]["end_picture"] else None)
     (d / "graph_swap.json").write_text(json.dumps(g, indent=1))
     return g
 
@@ -1915,7 +2087,7 @@ def status(root, job, now=None):
     elif is_mesh(m):
         kind, model, label = "mesh", MESH_MODEL, MESH_MODEL_LABEL
     elif is_film(m):
-        kind, model, label = "film", FILM_MODEL, FILM_MODEL_LABEL
+        kind, model, label = "film", GUIDE_MODEL if is_guide(m) else FILM_MODEL, FILM_MODEL_LABEL
         if "speeds" in m:                              # a finished speed test
             extra.update(speeds=m["speeds"], sparse_ran=m.get("sparse_ran"))
     else:

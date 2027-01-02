@@ -10,8 +10,8 @@ import numpy as np
 MAX_SECONDS = 30.0
 
 
-def sh(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+def sh(cmd, timeout=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if r.returncode:
         raise RuntimeError(f"{cmd[0]} failed: {r.stderr[-800:]}")
     return r.stdout
@@ -19,7 +19,8 @@ def sh(cmd):
 
 def probe(path):
     """Return dict(duration, fps, width, height, has_audio)."""
-    j = json.loads(sh(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]))
+    j = json.loads(sh(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_streams", "-show_format", "-of", "json",
+                       str(path)], timeout=30))
     v = next(s for s in j["streams"] if s["codec_type"] == "video")
     num, den = v["avg_frame_rate"].split("/")
     return {

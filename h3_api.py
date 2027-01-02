@@ -38,6 +38,11 @@ Film clip (start picture, optional end picture, one sentence -> a clip; MiniMax 
                             -> {"job", "state": "queued", "estimate"}; the PAID run starts at once. Territory header as on
                             /swap (451). No tick, or a bad field: 400 {"error", "message"}. Model files not there yet:
                             409 {"weights": "downloading", ...} and their download (CPU only) starts once. No consent box.
+    With a GUIDE CLIP instead of a start picture (the same route, so the router needs no change): guide (.mp4/.mov/.webm, 2.5 to
+                            15 s, up to 60 MB) and 1 to 9 `picture` fields (jpg/png/webp, in order), prompt with the tags
+                            <Video 1> (required) and <Picture 1>..<Picture 9>, territory, resolution, seed. No start, end or
+                            length: the clip takes the guide's shape and length. H3's reference model follows the guide's
+                            movement and takes the looks from the pictures.
     The job is read with GET /status (the same shape, "kind": "film"; the paid run is the "swap" stage), GET /result and
     DELETE /job. /generate and /fixfaces refuse it (409). /health gains "film".
 
@@ -113,6 +118,10 @@ FILM_UNAVAILABLE = "Film clips are not set up on this engine."
 FILM_DOWNLOADING = ("The film clip model files (about 23 GB, more on a new setup) are not on your Modal account yet. They "
                     "are downloading, or waiting for another download to finish (CPU only, no GPU). Try again in about half "
                     "an hour.")
+GUIDE_DOWNLOADING = ("The model files for filming from a guide clip (about 21 GB, about 40 GB on a new setup) are not on your "
+                     "Modal account yet. They are downloading, or waiting for another download to finish (CPU only, no GPU). "
+                     "Try again in about half an hour.")
+GUIDE_MIXED = "Send either a start picture, or a guide clip with pictures, not both."
 FILM_ESTIMATE_BASIS = ("Not measured yet: no film clip run has been timed, so there is no time or cost figure. Modal bills "
                        "the exact amount to your own account.")
 
@@ -121,8 +130,8 @@ def film_estimate(request):
     """The swap estimate's shape, with no number that was not measured."""
     return {"approx": True, "clips": 1, "seconds": float(request["length"]), "resolution": request["resolution"],
             "width": request["width"], "height": request["height"], "frames": request["frames"],
-            "clip_seconds": round(request["frames"] / h3.FPS, 2), "steps": h3.FILM_STEPS, "check_minutes": None,
-            "swap_minutes": None, "basis": FILM_ESTIMATE_BASIS}
+            "clip_seconds": round(request["frames"] / h3.FPS, 2), "steps": request.get("steps", h3.FILM_STEPS),
+            "check_minutes": None, "swap_minutes": None, "basis": FILM_ESTIMATE_BASIS}
 
 
 MESH_UNAVAILABLE = "3D models are not set up on this engine."
@@ -245,7 +254,8 @@ def estimate(request, clips):
 def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, before_read=lambda: None,
                  after_write=lambda: None, probe=None, spawn_faces=None, faces_weights_state=None,
                  model_weights_state=None, spawn_model_weights=None, spawn_film=None, film_weights_state=None,
-                 spawn_film_weights=None, spawn_mesh=None, mesh_weights_state=None, spawn_mesh_weights=None, spawn_scan=None,
+                 spawn_film_weights=None, guide_weights_state=None, spawn_guide_weights=None, spawn_mesh=None,
+                 mesh_weights_state=None, spawn_mesh_weights=None, spawn_scan=None,
                  scan_weights_state=None, spawn_scan_weights=None, spawn_lips=None, lips_weights_state=None,
                  spawn_lips_weights=None, measure=lips_core.measure, spawn_motion=None, motion_weights_state=None,
                  spawn_motion_weights=None):
@@ -255,7 +265,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
     `model_weights_state(model)` / `spawn_model_weights(model)`: the same for one hybrid H3 model file; without them only
     the original model (ref2va) is offered. `probe(path)` reads the video (swapkit.probe by default). Without `spawn_faces`
     the Fix faces routes answer 501. `spawn_film(job)`, `film_weights_state()` and `spawn_film_weights()` do the same for
-    film clips; without them POST /film answers 501 and /health has no "film". `spawn_mesh(job)`, `mesh_weights_state()` and
+    film clips; without them POST /film answers 501 and /health has no "film". `guide_weights_state()` and
+    `spawn_guide_weights()` add film clips from a guide clip (the same route and job). `spawn_mesh(job)`, `mesh_weights_state()` and
     `spawn_mesh_weights()` are the same for 3D models (POST /mesh, /health "mesh"), and `spawn_scan(job)`,
     `scan_weights_state()`, `spawn_scan_weights()` for 3D scans (POST /scan, /health "scan"), and `spawn_lips(job)`,
     `lips_weights_state()`, `spawn_lips_weights()` for new words on a video (POST /lips, /health "lips"), and
@@ -285,6 +296,8 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         raise tsvc.JobError(model_downloading(model), 409)
 
     film_on = None not in (spawn_film, film_weights_state, spawn_film_weights)
+
+    guide_on = film_on and None not in (guide_weights_state, spawn_guide_weights)      # film clips from a guide clip
 
     mesh_on = None not in (spawn_mesh, mesh_weights_state, spawn_mesh_weights)
 
@@ -323,6 +336,9 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         before_read()
         film = {"film": {"ready": film_weights_state() == "ready", "resolutions": list(h3.PRESETS),
                          "seconds": {k: (int(v) if v == int(v) else v) for k, v in h3.FILM_SECONDS.items()}}} if film_on else {}
+        if guide_on:
+            film["film"]["guide"] = {"ready": guide_weights_state() == "ready", "pictures": h3.GUIDE_MAX_PICTURES,
+                                     "resolutions": list(h3.GUIDE_RESOLUTIONS)}
         mesh = {"mesh": {"ready": mesh_weights_state() == "ready", "details": list(h3.MESH_DETAILS)}} if mesh_on else {}
         scan = {"scan": {"ready": scan_weights_state() == "ready", "modes": list(scan_core.MODES),
                          "qualities": list(scan_core.QUALITIES)}} if scan_on else {}
@@ -378,17 +394,26 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
         st = h3.status(root, job)
         return {"job": job, "estimate": estimate(st["request"], st["clips"])}
 
+    def sent(upload):
+        return upload is not None and bool(upload.filename or upload.size)
+
     def film_error(message, status, **extra):
         return JSONResponse({"error": message, "message": message, **extra}, status_code=status)
 
     @app.post("/film")
     async def film(start: UploadFile = File(None), end: UploadFile = File(None), prompt: str = Form(""),
                    territory: str = Form(""), resolution: str = Form(h3.DEFAULT_RESOLUTION), length: str = Form(""),
-                   seed: str = Form(""), recipe: str = Form(""), x_syok_country: str = Header(None)):
+                   seed: str = Form(""), recipe: str = Form(""), guide: UploadFile = File(None),
+                   picture: list[UploadFile] = File(None), x_syok_country: str = Header(None)):
         # The licence gate comes first: nothing is read, stored or started for a refused country.
         country = territory_gate(x_syok_country)
         if not terr.territory_consent_given(territory):
             return film_error(TICK_ERROR, 400)
+        # a form's untouched file box (no name, no bytes) is no file; an untouched start box is left to the start picture's own check
+        guide, picture = (guide if sent(guide) else None), [p for p in picture or [] if sent(p)]
+        if guide is not None or picture:
+            return await film_from_guide(country, territory, start, end, guide, picture, prompt, resolution, length, seed,
+                                         recipe)
         if not film_on:
             return film_error(FILM_UNAVAILABLE, 501)
         try:
@@ -410,10 +435,42 @@ def build_h3_app(root, spawn_check, spawn_swap, spawn_weights, weights_state, be
                 if state == "missing":
                     spawn_film_weights()
                 return film_error(FILM_DOWNLOADING, 409, weights="downloading")
-            record = terr.make_territory_record(country, territory)
             job = h3.new_film_job(root, pictures[0], pictures[1], prompt, resolution, length, seed, recipe)
         except tsvc.JobError as e:
             return film_error(str(e), e.status)
+        return run_film(job, country, territory)
+
+    async def film_from_guide(country, territory, start, end, guide, pictures, prompt, resolution, length, seed, recipe):
+        """POST /film with a guide clip. The caller has already passed the licence gate."""
+        if not guide_on:
+            return film_error(FILM_UNAVAILABLE, 501)
+        try:
+            # the words and the parts sent are checked before a download starts; the files themselves before anything is stored
+            if sent(start) or sent(end):
+                raise tsvc.JobError(GUIDE_MIXED)
+            if guide is None:
+                raise tsvc.JobError("Add the guide clip.")
+            if length.strip():
+                raise tsvc.JobError("Leave the length out: the clip is as long as the guide clip.")
+            if recipe not in ("", "usual"):
+                raise tsvc.JobError("The speed test films from a start picture, not from a guide clip.")
+            h3.check_guide_fields(prompt, len(pictures), resolution, seed)
+            before_read()
+            state = guide_weights_state()
+            if state != "ready":
+                if state == "missing":
+                    spawn_guide_weights()
+                return film_error(GUIDE_DOWNLOADING, 409, weights="downloading")
+            clip = await guide.read(tsvc.MAX_VIDEO_BYTES + 1)
+            shots = [await p.read(tsvc.MAX_PHOTO_BYTES + 1) for p in pictures]
+            job = await run_in_threadpool(h3.new_guide_job, root, clip, shots, prompt, resolution, seed)
+        except tsvc.JobError as e:
+            return film_error(str(e), e.status)
+        return run_film(job, country, territory)
+
+    def run_film(job, country, territory):
+        """Record the licence tick, queue the stored film job and start its paid run."""
+        record = terr.make_territory_record(country, territory)       # raises PermissionError only if a check above was skipped
         d = tsvc.job_dir(root, job)
         meta = tsvc.read_meta(d)
         meta.update(h3_territory="yes", country=country, territory_record=record)
